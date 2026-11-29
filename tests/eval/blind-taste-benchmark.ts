@@ -457,8 +457,8 @@ ${diaries || '  - 暂无'}`;
 
 | 盲测卷号 | 对应方案 | 执行通道 / 模型 | 3 章总字数 | 静态 AI 套话命中 |
 | :--- | :--- | :--- | ---: | ---: |
-| **卷甲** (`sample_blind_甲.md`) | **${jiaIsB ? 'Novel Harness v2.0（作家大脑轻架构）' : '单模型常规裸写基线'}** | ${jiaIsB ? `${trackB.provider} / ${trackB.model}` : `${trackA.provider} / ${trackA.model}`} | ${jiaIsB ? bWords : aWords} 字 | ${jiaIsB ? bHits : aHits} 次 |
-| **卷乙** (`sample_blind_乙.md`) | **${jiaIsB ? '单模型常规裸写基线' : 'Novel Harness v2.0（作家大脑轻架构）'}** | ${jiaIsB ? `${trackA.provider} / ${trackA.model}` : `${trackB.provider} / ${trackB.model}`} | ${jiaIsB ? aWords : bWords} 字 | ${jiaIsB ? aHits : bHits} 次 |
+| **卷甲** (\`sample_blind_甲.md\`) | **${jiaIsB ? 'Novel Harness v2.0（作家大脑轻架构）' : '单模型常规裸写基线'}** | ${jiaIsB ? `${trackB.provider} / ${trackB.model}` : `${trackA.provider} / ${trackA.model}`} | ${jiaIsB ? bWords : aWords} 字 | ${jiaIsB ? bHits : aHits} 次 |
+| **卷乙** (\`sample_blind_乙.md\`) | **${jiaIsB ? '单模型常规裸写基线' : 'Novel Harness v2.0（作家大脑轻架构）'}** | ${jiaIsB ? `${trackA.provider} / ${trackA.model}` : `${trackB.provider} / ${trackB.model}`} | ${jiaIsB ? aWords : bWords} 字 | ${jiaIsB ? aHits : bHits} 次 |
 
 ---
 

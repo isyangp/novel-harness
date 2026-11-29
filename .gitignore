@@ -4,7 +4,7 @@ dist/
 data/*.db
 data/*.db-shm
 data/*.db-wal
-data/v2-samples/bridge/
+data/v2-samples/
 .obsidian/
 .DS_Store
 *.log
