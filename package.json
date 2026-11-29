@@ -1,0 +1,26 @@
+{
+  "name": "novel-harness",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "StoryCrew (私享剧场) × Novel Harness — 基于 DeepSeek Harness (Cordis / dsh) 内核的沉浸式 AI 剧组小说平台",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=@novel-harness/contracts && npm run build --workspace=@novel-harness/canon && npm run build --workspace=@novel-harness/kernel && npm run build --workspace=@novel-harness/crew && npm run build --workspace=@novel-harness/server && npm run build --workspace=@novel-harness/web",
+    "dev:server": "npm run dev --workspace=@novel-harness/server",
+    "dev:web": "npm run dev --workspace=@novel-harness/web",
+    "start": "npm run start --workspace=@novel-harness/server",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "eval": "tsx tests/eval/narrative-eval.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

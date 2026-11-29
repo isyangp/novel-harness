@@ -1,0 +1,17 @@
+{
+  "name": "@novel-harness/server",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "dependencies": {
+    "@novel-harness/canon": "*",
+    "@novel-harness/contracts": "*",
+    "@novel-harness/crew": "*",
+    "@novel-harness/kernel": "*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js"
+  }
+}

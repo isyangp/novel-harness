@@ -1,0 +1,12 @@
+node_modules/
+.runtime/
+dist/
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/v2-samples/bridge/
+.obsidian/
+.DS_Store
+*.log
+.env
+.env.local
