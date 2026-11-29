@@ -14,6 +14,11 @@ export { actorSandboxPlugin, ActorSandboxService } from './plugins/actorSandbox.
 export { directorPlugin, DirectorService, type ChapterBeatPlan } from './plugins/director.js';
 export { dnaDecoderPlugin, DnaDecoderService } from './plugins/dnaDecoder.js';
 export {
+  primingAssistantPlugin,
+  PrimingAssistantService,
+  type PreparedDossierResult,
+} from './plugins/primingAssistant.js';
+export {
   CanonStewardService,
   CriticLinterService,
   getActiveBlacklist,
@@ -21,4 +26,10 @@ export {
   proseAndCriticPlugins,
   ProseRendererService,
 } from './plugins/proseAndCritic.js';
-export { screenwriterPlugin, ScreenwriterService } from './plugins/screenwriter.js';
+export { screenwriterPlugin, ScreenwriterService, type ScreenwriterBrief } from './plugins/screenwriter.js';
+export {
+  extractJsonObject,
+  invokeStructuredJson,
+  parseChapterMarkdown,
+  StructuredOutputError,
+} from './utils/llmJson.js';

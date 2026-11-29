@@ -8,7 +8,10 @@ export {
 export { NovelHarnessKernel, type KernelBootOptions } from './harness.js';
 export { LookAheadQueueService, type PreproduceTaskFn } from './lookahead.js';
 export {
+  estimateCostCny,
+  estimateTokens,
   PrefixCacheTracker,
+  type CustomModelInvoker,
   type ModelInvocationRequest,
   type ModelInvocationResult,
   type ProviderTestResult,

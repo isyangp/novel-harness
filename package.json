@@ -15,7 +15,8 @@
     "start": "npm run start --workspace=@novel-harness/server",
     "test": "vitest run",
     "test:watch": "vitest",
-    "eval": "tsx tests/eval/narrative-eval.ts"
+    "eval": "tsx tests/eval/narrative-eval.ts",
+    "sample:v2": "tsx tests/eval/blind-taste-benchmark.ts"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

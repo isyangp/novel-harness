@@ -2,22 +2,13 @@ import crypto from 'node:crypto';
 import { Context, Service } from '@deepseek-ai/cordis';
 import type { BookDnaCard, SeedCharacterSpec, StepTelemetry } from '@novel-harness/contracts';
 import '@novel-harness/kernel';
+import { invokeStructuredJson } from '../utils/llmJson.js';
+import type { PrimingAssistantService } from './primingAssistant.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     dnaDecoder: DnaDecoderService;
-  }
-}
-
-function extractJsonObject(raw: string): Record<string, unknown> | null {
-  const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  try {
-    return JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
-  } catch {
-    return null;
+    primingAssistant: PrimingAssistantService;
   }
 }
 
@@ -374,71 +365,244 @@ export class DnaDecoderService extends Service {
     super(ctx, 'dnaDecoder');
   }
 
-  async decode(query: string): Promise<{ dnaCard: BookDnaCard; telemetry: StepTelemetry }> {
+  async decode(
+    query: string,
+    options?: { userReferenceTexts?: string[]; signal?: AbortSignal },
+  ): Promise<{ dnaCard: BookDnaCard; telemetry: StepTelemetry; telemetrySteps?: StepTelemetry[] }> {
     const fallback = buildKnownBookDna(query) ?? buildGenericDynamicDna(query);
 
-    const stablePrefixPrompt = `你是 StoryCrew 剧组的「名作 DNA 逆向解析师」。
-你的职责绝不是写百科简介，而是像资深老书友一样精准提炼一部作品为什么让人上头。
-你必须严格输出合法 JSON（不要附加 Markdown 解释），结构包含：
-bookTitle, emotionalPoison, classicHooks([{id,label,type:"thrill"|"regret",description}]), worldRuleSkeleton(string[]), recommendedTweaks([{id,label,defaultChecked}]), suggestedCustomization({worldStage,relationshipTension,sweetAngstRatio,mode,presetId,tweaks}), seedCharacters(3个立体角色，各自有 id,name,role,archetype,publicPersona,privateAgenda,initialOutfit,initialItems,initialLocation,initialSecretTitle,initialSecretContent,speechStyle,initialAffection)。
-注意：如采用 original_remix 模式，请“保留神韵与情绪张力、重组原创人物与舞台”。`;
+    const stablePrefixPrompt = `你是 StoryCrew × Novel Harness 剧组的「书魂策划师（后台建组核心）」。
+你的任务是读取用户输入的任意书名、作者、角色或桥段（Give Anything），在后台建构这部私享新篇的基础剧组阵容、世界骨架与故事方向。
+注意：
+1. 本步输出仅用于剧组内部建组（前台读者不会直接看到这些分析词）。
+2. 如采用 original_remix 模式，必须“保留神韵、情绪体温、人物品格与硬核战力压迫感，重组全新的原创人名与舞台”，严禁直接照抄原著角色名。
+3. 种子角色（3~4位）不能是千篇一律的“清冷克制端架子”，必须自带品格反差、真实烟火气与明确利益/命运纠葛。
+4. 必须严格输出合法 JSON（不要 Markdown 围栏或多余说明）。`;
 
-    const dynamicUserPrompt = `用户输入心头好书名/角色/名场面：「${query}」
-请产出极具书友共鸣的《懂哥式作品 DNA 卡》JSON。`;
+    const dynamicUserPrompt = `用户输入（Give Anything）：「${query}」
+请输出严格 JSON：
+{
+  "bookTitle": "简洁书名（如：星陨长夜）",
+  "emotionalPoison": "后台内部记录的一句话核心情绪母题（不直接给前台看）",
+  "classicHooks": [
+    { "id": "h1", "label": "核心看点/情绪锚点1", "type": "thrill" | "regret", "description": "简明说明" },
+    { "id": "h2", "label": "核心看点/情绪锚点2", "type": "thrill" | "regret", "description": "简明说明" }
+  ],
+  "worldRuleSkeleton": ["世界与力量/规则硬约束1", "硬代价规则2", "势力压迫规则3"],
+  "recommendedTweaks": [
+    { "id": "t1", "label": "给读者的极轻口味微调1", "defaultChecked": true },
+    { "id": "t2", "label": "给读者的极轻口味微调2", "defaultChecked": false }
+  ],
+  "suggestedCustomization": {
+    "worldStage": "东方玄幻 | 古代权谋 | 现代豪门 | 都市异能 | 西幻奇谈",
+    "relationshipTension": "双向奔赴 | 宿敌拉扯 | 师徒/伴生羁绊 | 群像修罗场",
+    "sweetAngstRatio": "刀里找糖意难平 | 温情烟火克制刀 | 先抑后扬热血破局",
+    "mode": "original_remix",
+    "presetId": "xuanhuan_passion | guyan_tension | urban_suspense",
+    "tweaks": ["..."]
+  },
+  "seedCharacters": [
+    {
+      "id": "char_lead",
+      "name": "原创主角名",
+      "role": "protagonist",
+      "archetype": "立体人物定位",
+      "publicPersona": "外人眼中的模样",
+      "privateAgenda": "当下最紧迫的私密目标",
+      "initialOutfit": "具体衣着",
+      "initialItems": ["随身关键小物1", "小物2"],
+      "initialLocation": "开篇具体地点",
+      "initialSecretTitle": "核心秘密短标题",
+      "initialSecretContent": "秘密具体内容",
+      "speechStyle": "口语与说话质感",
+      "initialAffection": 20
+    },
+    { "id": "char_bond", "role": "love_interest" | "wildcard", "...": "核心羁绊角色" },
+    { "id": "char_rival", "role": "antagonist", "...": "压迫感对手/上位者" }
+  ]
+}`;
 
-    const res = await this.ctx.modelRouter.invoke({
+    const result = await invokeStructuredJson<BookDnaCard>({
+      router: this.ctx.modelRouter,
       pluginId: 'crew.dna-decoder',
       role: 'dna_decoder',
       stablePrefixPrompt,
       dynamicUserPrompt,
-      jsonMode: true,
-      maxTokens: 2200,
+      schemaHint:
+        '必须包含 bookTitle(string), emotionalPoison(string), worldRuleSkeleton(string[]), seedCharacters(>=2个完整角色，含 id/name/role/archetype/privateAgenda/initialLocation/initialSecretTitle/initialSecretContent/speechStyle)',
+      maxTokens: 2600,
       standInOutputHint: 900,
+      signal: options?.signal,
+      standInFallback: () => fallback,
+      validate: (parsed) => {
+        if (typeof parsed.bookTitle !== 'string' || parsed.bookTitle.trim().length < 2) {
+          return { ok: false, reason: '缺少有效的 bookTitle' };
+        }
+        if (typeof parsed.emotionalPoison !== 'string' || parsed.emotionalPoison.trim().length < 6) {
+          return { ok: false, reason: '缺少有效的 emotionalPoison' };
+        }
+        if (!Array.isArray(parsed.seedCharacters) || parsed.seedCharacters.length < 2) {
+          return { ok: false, reason: 'seedCharacters 必须至少包含 2 个完整角色' };
+        }
+
+        const validChars: SeedCharacterSpec[] = [];
+        const validRoles = new Set(['protagonist', 'love_interest', 'antagonist', 'ally', 'wildcard']);
+        for (let i = 0; i < parsed.seedCharacters.length; i++) {
+          const raw = parsed.seedCharacters[i] as Record<string, unknown>;
+          if (!raw || typeof raw.name !== 'string' || raw.name.trim().length === 0) continue;
+          const role =
+            typeof raw.role === 'string' && validRoles.has(raw.role)
+              ? (raw.role as SeedCharacterSpec['role'])
+              : i === 0
+                ? 'protagonist'
+                : i === 1
+                  ? 'love_interest'
+                  : 'antagonist';
+          validChars.push({
+            id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `char_${i + 1}`,
+            name: raw.name.trim(),
+            role,
+            archetype: typeof raw.archetype === 'string' ? raw.archetype.trim() : '立体角色',
+            publicPersona:
+              typeof raw.publicPersona === 'string' ? raw.publicPersona.trim() : '行事低调',
+            privateAgenda:
+              typeof raw.privateAgenda === 'string' ? raw.privateAgenda.trim() : '守住底线并破局',
+            initialOutfit:
+              typeof raw.initialOutfit === 'string' ? raw.initialOutfit.trim() : '寻常便服',
+            initialItems: Array.isArray(raw.initialItems)
+              ? raw.initialItems.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+              : ['随身旧物'],
+            initialLocation:
+              typeof raw.initialLocation === 'string' ? raw.initialLocation.trim() : '城南旧街',
+            initialSecretTitle:
+              typeof raw.initialSecretTitle === 'string' ? raw.initialSecretTitle.trim() : '未言明的旧秘',
+            initialSecretContent:
+              typeof raw.initialSecretContent === 'string'
+                ? raw.initialSecretContent.trim()
+                : '一段牵动命运的隐秘往事',
+            speechStyle:
+              typeof raw.speechStyle === 'string' ? raw.speechStyle.trim() : '自然口语，克制直接',
+            initialAffection: typeof raw.initialAffection === 'number' ? raw.initialAffection : 20,
+          });
+        }
+
+        if (validChars.length < 2) {
+          return { ok: false, reason: '解析后有效角色不足 2 人' };
+        }
+
+        const rawCust = (parsed.suggestedCustomization ?? {}) as Record<string, unknown>;
+        const presetId =
+          rawCust.presetId === 'xuanhuan_passion' ||
+          rawCust.presetId === 'guyan_tension' ||
+          rawCust.presetId === 'urban_suspense'
+            ? rawCust.presetId
+            : fallback.suggestedCustomization.presetId;
+
+        const tweaks = Array.isArray(parsed.recommendedTweaks)
+          ? (parsed.recommendedTweaks as Array<Record<string, unknown>>)
+              .filter((t) => t && typeof t.label === 'string' && t.label.trim().length > 0)
+              .map((t, idx) => ({
+                id: typeof t.id === 'string' ? t.id : `tw_${idx + 1}`,
+                label: String(t.label).trim(),
+                defaultChecked: Boolean(t.defaultChecked),
+              }))
+          : fallback.recommendedTweaks;
+
+        const hooks = Array.isArray(parsed.classicHooks)
+          ? (parsed.classicHooks as Array<Record<string, unknown>>)
+              .filter((h) => h && typeof h.label === 'string')
+              .map((h, idx) => ({
+                id: typeof h.id === 'string' ? h.id : `h_${idx + 1}`,
+                label: String(h.label).trim(),
+                type: (h.type === 'regret' ? 'regret' : 'thrill') as 'thrill' | 'regret',
+                description: typeof h.description === 'string' ? h.description.trim() : '',
+              }))
+          : fallback.classicHooks;
+
+        const worldRuleSkeleton = Array.isArray(parsed.worldRuleSkeleton)
+          ? parsed.worldRuleSkeleton.filter(
+              (x): x is string => typeof x === 'string' && x.trim().length > 2,
+            )
+          : fallback.worldRuleSkeleton;
+
+        return {
+          ok: true,
+          value: {
+            id: `dna_${crypto.randomUUID().slice(0, 8)}`,
+            sourceQuery: query,
+            bookTitle: parsed.bookTitle.trim(),
+            emotionalPoison: parsed.emotionalPoison.trim(),
+            classicHooks: hooks.length > 0 ? hooks : fallback.classicHooks,
+            worldRuleSkeleton:
+              worldRuleSkeleton.length > 0 ? worldRuleSkeleton : fallback.worldRuleSkeleton,
+            recommendedTweaks: tweaks.length > 0 ? tweaks : fallback.recommendedTweaks,
+            suggestedCustomization: {
+              worldStage:
+                typeof rawCust.worldStage === 'string'
+                  ? rawCust.worldStage
+                  : fallback.suggestedCustomization.worldStage,
+              relationshipTension:
+                typeof rawCust.relationshipTension === 'string'
+                  ? rawCust.relationshipTension
+                  : fallback.suggestedCustomization.relationshipTension,
+              sweetAngstRatio:
+                typeof rawCust.sweetAngstRatio === 'string'
+                  ? rawCust.sweetAngstRatio
+                  : fallback.suggestedCustomization.sweetAngstRatio,
+              mode:
+                rawCust.mode === 'parallel_fanfic' ? 'parallel_fanfic' : 'original_remix',
+              presetId,
+              tweaks: Array.isArray(rawCust.tweaks)
+                ? rawCust.tweaks.filter((x): x is string => typeof x === 'string')
+                : tweaks.filter((t) => t.defaultChecked).map((t) => t.label),
+            },
+            seedCharacters: validChars,
+            createdAt: new Date().toISOString(),
+          },
+        };
+      },
     });
 
-    if (res.usedStandIn || !res.text) {
-      return { dnaCard: fallback, telemetry: res.telemetry };
+    let dnaCard = result.data;
+    const allTelemetry = [...result.telemetrySteps];
+
+    // v2.0: Collaborate with PrimingAssistant (备戏策划 / 导演助理) to dynamically prepare
+    // frontstage ReaderPrelude + backstage InternalStoryBible (primingExcerpts) + CharacterSoulProfiles!
+    if (this.ctx.primingAssistant) {
+      const dossier = await this.ctx.primingAssistant.prepareStoryDossier({
+        dnaCard,
+        userReferenceTexts: options?.userReferenceTexts,
+        signal: options?.signal,
+      });
+      dnaCard = {
+        ...dnaCard,
+        prelude: dossier.prelude,
+        internalStoryBible: dossier.internalStoryBible,
+        seedCharacters: dossier.enrichedCharacters,
+      };
+      allTelemetry.push(...dossier.telemetrySteps);
     }
 
-    const parsed = extractJsonObject(res.text);
-    if (!parsed || typeof parsed.emotionalPoison !== 'string') {
-      return { dnaCard: fallback, telemetry: res.telemetry };
-    }
-
-    const merged: BookDnaCard = {
-      ...fallback,
-      bookTitle: typeof parsed.bookTitle === 'string' ? parsed.bookTitle : fallback.bookTitle,
-      emotionalPoison: parsed.emotionalPoison,
-      classicHooks: Array.isArray(parsed.classicHooks) && parsed.classicHooks.length > 0
-        ? (parsed.classicHooks as BookDnaCard['classicHooks'])
-        : fallback.classicHooks,
-      worldRuleSkeleton: Array.isArray(parsed.worldRuleSkeleton) && parsed.worldRuleSkeleton.length > 0
-        ? (parsed.worldRuleSkeleton as string[])
-        : fallback.worldRuleSkeleton,
-      recommendedTweaks: Array.isArray(parsed.recommendedTweaks) && parsed.recommendedTweaks.length > 0
-        ? (parsed.recommendedTweaks as BookDnaCard['recommendedTweaks'])
-        : fallback.recommendedTweaks,
-      seedCharacters: Array.isArray(parsed.seedCharacters) && parsed.seedCharacters.length >= 2
-        ? (parsed.seedCharacters as SeedCharacterSpec[])
-        : fallback.seedCharacters,
+    return {
+      dnaCard,
+      telemetry: allTelemetry[0] ?? result.telemetrySteps[0],
+      telemetrySteps: allTelemetry,
     };
-
-    return { dnaCard: merged, telemetry: res.telemetry };
   }
 }
 
 export const dnaDecoderPlugin = {
   name: 'crew-dna-decoder',
-  inject: ['pluginRegistry', 'modelRouter'] as const,
+  inject: ['pluginRegistry', 'modelRouter', 'primingAssistant'] as const,
   apply(ctx: Context): void {
     new DnaDecoderService(ctx);
     const dispose = ctx.pluginRegistry.register({
       id: 'crew-dna-decoder',
-      name: 'DNA 逆向解析插件',
-      version: '1.0.0',
+      name: '书魂策划插件',
+      version: '2.0.0',
       category: 'crew',
       role: 'dna_decoder',
-      description: '将书友输入的心头好作品逆向拆解为“情绪毒药 + 爽点锚点 + 规则骨架 + 种子剧组”。',
+      description: '解析用户 Give Anything 输入，协同备戏助理产出前台极简书魂引子与后台剧组全息建组档案。',
       status: 'active',
       cordisService: 'dnaDecoder',
     });

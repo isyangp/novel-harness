@@ -1,7 +1,10 @@
 export type StoryMode = 'original_remix' | 'parallel_fanfic';
 
+export type PipelineVersion = 'v1' | 'v2';
+
 export type CrewRole =
   | 'dna_decoder'
+  | 'priming_assistant'
   | 'director'
   | 'screenwriter'
   | 'actor_sandbox'
@@ -9,7 +12,7 @@ export type CrewRole =
   | 'prose_renderer'
   | 'critic_linter';
 
-export type ModelProviderType = 'standin' | 'openai_compat' | 'dsh_sdk';
+export type ModelProviderType = 'standin' | 'openai_compat' | 'dsh_sdk' | 'agent_bridge';
 
 export interface StoryCustomization {
   worldStage: string;
@@ -38,6 +41,21 @@ export interface HookCard {
   defaultWorldRules: string[];
 }
 
+export interface CharacterSoulProfile {
+  /** 品格与底线（死也不退让的原则） */
+  virtueAndCode: string;
+  /** 性格底色 + 反差漏气口（哪里会犯傻/嘴硬/有烟火气） */
+  temperamentAndFlaw: string;
+  /** 核心执念（最想要又最怕失去的具体之物） */
+  coreObsession: string;
+  /** 战力/能力定位 + 动用底牌的硬代价 */
+  powerTierAndCost: string;
+  /** 绝对不会怎么说话（如：不讲排比大道理、不端着打机锋） */
+  speechTaboos: string[];
+  /** 3~5 句极具活人感的不同情绪原声例句（Few-Shot） */
+  voiceSamples: string[];
+}
+
 export interface SeedCharacterSpec {
   id: string;
   name: string;
@@ -52,6 +70,7 @@ export interface SeedCharacterSpec {
   initialSecretContent: string;
   speechStyle: string;
   initialAffection: number;
+  soulProfile?: CharacterSoulProfile;
 }
 
 export interface DnaAnchor {
@@ -67,6 +86,49 @@ export interface DnaTweakOption {
   defaultChecked: boolean;
 }
 
+/**
+ * 前台读者可见：极简、克制、零“懂哥点评”（电路板物理隔离 · 前台成品层）
+ */
+export interface ReaderPrelude {
+  displayTitle: string;
+  evocativeQuote: string;
+  moodWhisper: string;
+  optionalTweaks: DnaTweakOption[];
+}
+
+export type StoryPacingProfile =
+  | 'slow_burn_warmth'
+  | 'passionate_escalate'
+  | 'suspense_irony';
+
+export interface PrimingExcerpt {
+  purpose: 'daily_breath' | 'emotional_peak' | 'world_tension';
+  label: string;
+  excerpt: string;
+  craftNote: string;
+}
+
+/**
+ * 后台剧组机密策划案：严禁直接暴露给普通读者 UI（电路板物理隔离 · 后台机箱层）
+ */
+export interface InternalStoryBible {
+  sourceReference: string;
+  emotionalSpine: string;
+  storyPremiseArc: string;
+  worldAndPowerSystem: string[];
+  pacingProfile: StoryPacingProfile;
+  primingExcerpts: PrimingExcerpt[];
+  styleTaboos: string[];
+  preparedBy: 'priming_assistant' | 'standin';
+  initialAnchors?: Array<{ label: string; emotionalWeight: string }>;
+  initialDebts?: Array<{
+    kind: 'thrill_grudge' | 'emotional_promise' | 'mystery_threat';
+    summary: string;
+    intensity: 1 | 2 | 3 | 4 | 5;
+  }>;
+  compiledSoulPrefix?: string;
+}
+
 export interface BookDnaCard {
   id: string;
   sourceQuery: string;
@@ -77,6 +139,10 @@ export interface BookDnaCard {
   recommendedTweaks: DnaTweakOption[];
   suggestedCustomization: StoryCustomization;
   seedCharacters: SeedCharacterSpec[];
+  /** v2.0 前台成品层：极简书魂引子 */
+  prelude?: ReaderPrelude;
+  /** v2.0 后台机箱层：策划/导演助理动态备戏档案 */
+  internalStoryBible?: InternalStoryBible;
   createdAt: string;
 }
 
@@ -91,6 +157,7 @@ export interface StepTelemetry {
   inputTokensEst: number;
   outputTokensEst: number;
   prefixCacheHitEst: boolean;
+  actualCacheHitTokens?: number;
   costCnyEst: number;
 }
 
@@ -145,6 +212,8 @@ export interface CharacterState {
   knownSecretIds: string[];
   privateAgenda: string;
   emotionalState: string;
+  /** v2.0 全息活人角色档案（品格/性格漏气口/战力与代价/原声标本） */
+  soulProfile?: CharacterSoulProfile;
 }
 
 export interface WorldSecret {
@@ -185,6 +254,53 @@ export interface DirectorDirective {
   consumedAtChapter?: number;
 }
 
+export type ChapterMoodPhase = 'build_up' | 'escalate' | 'payoff';
+
+export interface LivingAnchor {
+  id: string;
+  label: string;
+  emotionalWeight: string;
+  introducedChapter: number;
+  lastCallbackChapter?: number;
+  status: 'active' | 'shattered' | 'fulfilled';
+}
+
+export interface UnpaidDebt {
+  id: string;
+  kind: 'thrill_grudge' | 'emotional_promise' | 'mystery_threat';
+  summary: string;
+  createdChapter: number;
+  intensity: 1 | 2 | 3 | 4 | 5;
+  resolved: boolean;
+}
+
+export interface MiniArcState {
+  arcIndex: number;
+  chapterInArc: number;
+  plannedArcLength: number;
+  currentPhase: ChapterMoodPhase;
+  arcGoal: string;
+}
+
+export interface WriterStickyNote {
+  chapterTitle: string;
+  sceneLocation: string;
+  timelineLabel: string;
+  moodPhase: ChapterMoodPhase;
+  readerAftertaste: string;
+  povCharacterId: string;
+  hardBeats: string[];
+  anchorsToTouch: string[];
+  debtsToAdvance: string[];
+  worldRuleReminders: string[];
+  needIsolatedRehearsal: boolean;
+  rehearsalFocus?: string;
+  focalActorIds: string[];
+  cliffhangerTarget: string;
+  directivesAddressed: string[];
+  futureBeatWovenId?: string;
+}
+
 export interface WorldSnapshot {
   projectId: string;
   branchId: string;
@@ -199,6 +315,12 @@ export interface WorldSnapshot {
   futureBeats: FutureBeat[];
   pendingDirectives: DirectorDirective[];
   recentSummary: string;
+  /** v2.0 活态三维账本增量字段（全部向后兼容） */
+  schemaVersion?: number;
+  powerScaleRules?: string[];
+  livingAnchors?: LivingAnchor[];
+  unpaidDebts?: UnpaidDebt[];
+  miniArc?: MiniArcState;
 }
 
 export interface IsolationAudit {
@@ -330,6 +452,27 @@ export interface ChapterStateDelta {
   }>;
   completedFutureBeatIds?: string[];
   consumedDirectiveIds?: string[];
+  /** v2.0 三维活态记忆账本增量操作 */
+  powerScaleUpdates?: string[];
+  newAnchors?: Array<{
+    id?: string;
+    label: string;
+    emotionalWeight: string;
+  }>;
+  updateAnchors?: Array<{
+    idOrLabel: string;
+    callback?: boolean;
+    status?: LivingAnchor['status'];
+  }>;
+  newDebts?: Array<{
+    id?: string;
+    kind: UnpaidDebt['kind'];
+    summary: string;
+    intensity?: 1 | 2 | 3 | 4 | 5;
+  }>;
+  resolveDebtIds?: string[];
+  miniArcUpdate?: Partial<MiniArcState>;
+  cliffhangerHook?: string;
   summaryAddition: string;
 }
 
@@ -351,6 +494,10 @@ export interface ChapterNode {
   worldSnapshot: WorldSnapshot;
   telemetry: ChapterTelemetry;
   isPreproduced: boolean;
+  pipelineVersion?: PipelineVersion;
+  stickyNote?: WriterStickyNote;
+  rawDraftWordCount?: number;
+  editorSummary?: string;
   createdAt: string;
 }
 
@@ -360,6 +507,8 @@ export interface StoryProject {
   logline: string;
   sourceHookId?: string;
   dnaCard?: BookDnaCard;
+  prelude?: ReaderPrelude;
+  storyBible?: InternalStoryBible;
   customization: StoryCustomization;
   activeBranchId: string;
   activePresetId: string;
@@ -391,6 +540,7 @@ export interface RoleModelRoute {
 
 export interface HarnessRuntimeConfig {
   activeMode: ModelProviderType;
+  pipelineVersion?: PipelineVersion;
   providers: ProviderEndpointConfig[];
   roleRoutes: Record<CrewRole, RoleModelRoute>;
   maxNgRetries: number;

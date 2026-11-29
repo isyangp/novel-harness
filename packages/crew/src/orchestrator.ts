@@ -4,9 +4,12 @@ import type {
   BookDnaCard,
   ChapterNode,
   ChapterTelemetry,
+  CharacterSecretDiary,
   CharacterState,
   DirectorDirective,
   FutureBeat,
+  InternalStoryBible,
+  LivingAnchor,
   PilotBatch,
   ProjectDetailResponse,
   SeedCharacterSpec,
@@ -14,6 +17,7 @@ import type {
   StoryBranch,
   StoryCustomization,
   StoryProject,
+  UnpaidDebt,
   WorldSecret,
   WorldSnapshot,
 } from '@novel-harness/contracts';
@@ -22,6 +26,7 @@ import { getHookCardById, getPresetById } from './catalog.js';
 import { actorSandboxPlugin } from './plugins/actorSandbox.js';
 import { directorPlugin } from './plugins/director.js';
 import { dnaDecoderPlugin } from './plugins/dnaDecoder.js';
+import { primingAssistantPlugin } from './plugins/primingAssistant.js';
 import {
   getActiveBlacklist,
   proseAndCriticPlugins,
@@ -40,6 +45,7 @@ function seedToWorldSnapshot(params: {
   worldRules: string[];
   seedCharacters: SeedCharacterSpec[];
   logline: string;
+  storyBible?: InternalStoryBible;
 }): WorldSnapshot {
   const secrets: WorldSecret[] = [];
   const characters: CharacterState[] = params.seedCharacters.map((seed, idx) => {
@@ -69,6 +75,7 @@ function seedToWorldSnapshot(params: {
       knownSecretIds: [secretId],
       privateAgenda: seed.privateAgenda,
       emotionalState: '蓄势待发',
+      soulProfile: seed.soulProfile ? structuredClone(seed.soulProfile) : undefined,
     };
   });
 
@@ -77,13 +84,35 @@ function seedToWorldSnapshot(params: {
     characters[0]?.location ||
     '故事初始场景';
 
+  const livingAnchors: LivingAnchor[] = (params.storyBible?.initialAnchors ?? []).map((a, idx) => ({
+    id: `anc_init_${idx + 1}`,
+    label: a.label,
+    emotionalWeight: a.emotionalWeight,
+    introducedChapter: 0,
+    status: 'active',
+  }));
+
+  const unpaidDebts: UnpaidDebt[] = (params.storyBible?.initialDebts ?? []).map((d, idx) => ({
+    id: `debt_init_${idx + 1}`,
+    kind: d.kind,
+    summary: d.summary,
+    createdChapter: 0,
+    intensity: d.intensity,
+    resolved: false,
+  }));
+
+  const powerScaleRules =
+    params.storyBible?.worldAndPowerSystem && params.storyBible.worldAndPowerSystem.length > 0
+      ? [...params.storyBible.worldAndPowerSystem]
+      : [...params.worldRules];
+
   return {
     projectId: params.projectId,
     branchId: params.branchId,
     chapterNumber: 0,
-    timelineLabel: '序幕 · 风暴前夜',
+    timelineLabel: '序幕 · 山雨之前',
     currentSceneLocation: leadLocation,
-    tensionLevel: 55,
+    tensionLevel: 50,
     worldRules: [...params.worldRules],
     characters,
     secrets,
@@ -99,6 +128,17 @@ function seedToWorldSnapshot(params: {
     futureBeats: [],
     pendingDirectives: [],
     recentSummary: params.logline,
+    schemaVersion: 2,
+    powerScaleRules,
+    livingAnchors,
+    unpaidDebts,
+    miniArc: {
+      arcIndex: 1,
+      chapterInArc: 0,
+      plannedArcLength: 3,
+      currentPhase: 'build_up',
+      arcGoal: '黄金三章小波浪：立活人与切肤困境 → 危机与实力压迫加码 → 首次硬核破局与情感锚点兑现',
+    },
   };
 }
 
@@ -126,8 +166,11 @@ export class StoryCrewOrchestrator extends Service {
     super(ctx, 'storyCrew');
   }
 
-  async decodeBookDna(query: string): Promise<{ dnaCard: BookDnaCard; telemetry: StepTelemetry }> {
-    return this.ctx.dnaDecoder.decode(query);
+  async decodeBookDna(
+    query: string,
+    options?: { userReferenceTexts?: string[]; signal?: AbortSignal },
+  ): Promise<{ dnaCard: BookDnaCard; telemetry: StepTelemetry; telemetrySteps?: StepTelemetry[] }> {
+    return this.ctx.dnaDecoder.decode(query, options);
   }
 
   async createProjectFromHook(params: {
@@ -204,6 +247,7 @@ export class StoryCrewOrchestrator extends Service {
     dnaCard: BookDnaCard;
     customization?: Partial<StoryCustomization>;
     title?: string;
+    skipPilots?: boolean;
   }): Promise<ProjectDetailResponse> {
     const { dnaCard } = params;
     const now = new Date().toISOString();
@@ -216,16 +260,21 @@ export class StoryCrewOrchestrator extends Service {
       tweaks: params.customization?.tweaks ?? dnaCard.suggestedCustomization.tweaks,
     };
 
-    const baseBookTitle = dnaCard.bookTitle
-      .replace(/风味基因解码|懂哥式基因解码/g, '')
-      .replace(/[《》]/g, '')
-      .trim();
+    const baseBookTitle = (
+      dnaCard.prelude?.displayTitle ||
+      dnaCard.bookTitle
+        .replace(/风味基因解码|懂哥式基因解码/g, '')
+        .replace(/[《》]/g, '')
+        .trim()
+    ).trim();
 
     const project: StoryProject = {
       id: projectId,
-      title: params.title?.trim() || `${baseBookTitle} · 私享新篇`,
-      logline: dnaCard.emotionalPoison,
+      title: params.title?.trim() || (baseBookTitle.includes('私享') ? baseBookTitle : `${baseBookTitle} · 私享新篇`),
+      logline: dnaCard.internalStoryBible?.emotionalSpine || dnaCard.emotionalPoison,
       dnaCard,
+      prelude: dnaCard.prelude,
+      storyBible: dnaCard.internalStoryBible ? structuredClone(dnaCard.internalStoryBible) : undefined,
       customization,
       activeBranchId: branchId,
       activePresetId: customization.presetId,
@@ -249,11 +298,22 @@ export class StoryCrewOrchestrator extends Service {
       branchId,
       worldRules: dnaCard.worldRuleSkeleton,
       seedCharacters: dnaCard.seedCharacters,
-      logline: dnaCard.emotionalPoison,
+      logline: project.logline,
+      storyBible: project.storyBible,
     });
 
+    // Pre-compile immutable byte-identical storySoulPrefix before persisting project
+    if (this.ctx.primingAssistant) {
+      if (!project.storyBible) {
+        project.storyBible = this.ctx.primingAssistant.ensureFallbackStoryBible(project, snapshot);
+      }
+      this.ctx.primingAssistant.compileStorySoulPrefix(project, snapshot);
+    }
+
     this.ctx.canon.createProject(project, mainBranch, snapshot);
-    await this.shootPilots(projectId);
+    if (!params.skipPilots) {
+      await this.shootPilots(projectId);
+    }
     return this.getProjectDetail(projectId);
   }
 
@@ -304,7 +364,12 @@ export class StoryCrewOrchestrator extends Service {
   }
 
   /**
-   * Core 6-plugin chapter production pipeline with silent NG re-shoot loop.
+   * Novel Harness v2.0 Writer-Mind Chapter Production Pipeline:
+   * 1. Deterministic 3D Living Ledger Scan (`screenwriter`) + StoryArchitect Half-Page Sticky Note (`director`)
+   * 1.5. On-Demand Isolated Rehearsal (`actorSandbox`) — ONLY when `needIsolatedRehearsal === true`
+   * 2. Master Drafter (`proseRenderer`, `jsonMode: false`) with byte-identical `storySoulPrefix` + verbatim previous chapter tail
+   * 3. Independent Ruthless Editor (`criticLinter.editChapterProse`, `jsonMode: false`)
+   * 4. Full-Chapter 3D Living Canon Steward (`canonSteward`) + Deterministic Audit + Post-Chapter Isolated Secret Diaries
    */
   private async runCrewPipeline(params: {
     project: StoryProject;
@@ -312,16 +377,34 @@ export class StoryCrewOrchestrator extends Service {
     baseSnapshot: WorldSnapshot;
     parentChapterId: string | null;
     nextChapterNumber: number;
+    previousChapterTail?: string;
     signal?: AbortSignal;
   }): Promise<ChapterNode> {
-    const { project, branchId, baseSnapshot, parentChapterId, nextChapterNumber, signal } = params;
+    const {
+      project,
+      branchId,
+      baseSnapshot,
+      parentChapterId,
+      nextChapterNumber,
+      previousChapterTail,
+      signal,
+    } = params;
     const preset = getPresetById(project.activePresetId);
     const runtimeConfig = this.ctx.modelRouter.getConfig();
+    const pipelineVersion = runtimeConfig.pipelineVersion ?? 'v2';
     const blacklist = getActiveBlacklist(preset, runtimeConfig.aiBlacklistStrictness);
 
     const steps: StepTelemetry[] = [];
 
-    // 1. Screenwriter brief (foreshadowing & future beats)
+    // Ensure project has a compiled byte-identical StoryBible prefix before drafting
+    if (this.ctx.primingAssistant && !project.storyBible?.compiledSoulPrefix) {
+      if (!project.storyBible) {
+        project.storyBible = this.ctx.primingAssistant.ensureFallbackStoryBible(project, baseSnapshot);
+      }
+      this.ctx.primingAssistant.compileStorySoulPrefix(project, baseSnapshot);
+    }
+
+    // 1. Screenwriter 3D Living Ledger scan (deterministic in v2, zero extra LLM hop)
     const screenwriterBrief = await this.ctx.screenwriter.prepareChapterBrief({
       project,
       snapshot: baseSnapshot,
@@ -330,37 +413,51 @@ export class StoryCrewOrchestrator extends Service {
     });
     steps.push(screenwriterBrief.telemetry);
 
-    // 2. Director beat plan (absorbs Walkie-Talkie directives & pacing)
+    // 2. StoryArchitect half-page sticky note (dual-track wave + Single POV + on-demand rehearsal switch)
     const beatPlan = await this.ctx.director.planChapterBeats({
       project,
       snapshot: baseSnapshot,
       preset,
       nextChapterNumber,
       screenwriterNotes: screenwriterBrief.notes,
+      screenwriterBrief,
       signal,
     });
-    steps.push(beatPlan.telemetry);
+    steps.push(...(beatPlan.telemetrySteps ?? [beatPlan.telemetry]));
 
-    // 3. Actor isolated sandbox rehearsal (strict code-level information isolation!)
-    const rehearsal = await this.ctx.actorSandbox.rehearseScene({
-      snapshot: baseSnapshot,
-      beat: beatPlan,
-      preset,
-      nextChapterNumber,
-      signal,
-    });
-    steps.push(...rehearsal.telemetrySteps);
+    // 2.5 On-demand Actor Isolated Sandbox rehearsal (ONLY when needed or in v1 mode!)
+    const shouldRehearse =
+      pipelineVersion === 'v1' || Boolean(beatPlan.stickyNote?.needIsolatedRehearsal);
+    let turns = [] as ChapterNode['rehearsalTurns'];
+    let secretDiaries: CharacterSecretDiary[] = [];
+    let leakWarnings: string[] = [];
 
-    // 4. Prose rendering + Canon state extraction + Critic NG gate loop
+    if (shouldRehearse) {
+      const rehearsal = await this.ctx.actorSandbox.rehearseScene({
+        snapshot: baseSnapshot,
+        beat: beatPlan,
+        preset,
+        nextChapterNumber,
+        signal,
+      });
+      turns = rehearsal.turns;
+      secretDiaries = rehearsal.secretDiaries;
+      leakWarnings = rehearsal.leakWarnings;
+      steps.push(...rehearsal.telemetrySteps);
+    }
+
+    // 3. Master Drafter (non-JSON) -> Independent Ruthless Editor (non-JSON) -> Full-Chapter 3D Canon Steward -> Audit
     let ngRetries = 0;
     let fixFeedback: string | undefined;
     let finalTitle = '';
     let finalContent = '';
     let finalHook = '';
     let finalSnapshot = baseSnapshot;
+    let rawDraftWordCount = 0;
+    let editorSummary = '';
     let finalCriticReport = {
       passed: true,
-      score: 4.2,
+      score: 4.5,
       blacklistHits: [] as string[],
       continuityIssues: [] as string[],
       feedback: '审核通过',
@@ -374,38 +471,58 @@ export class StoryCrewOrchestrator extends Service {
         snapshot: baseSnapshot,
         preset,
         beat: beatPlan,
-        turns: rehearsal.turns,
+        turns,
         nextChapterNumber,
         blacklist,
+        previousChapterTail,
         criticFixFeedback: fixFeedback,
         signal,
       });
-      steps.push(rendered.telemetry);
+      steps.push(...(rendered.telemetrySteps ?? [rendered.telemetry]));
+      rawDraftWordCount = rendered.content.replace(/\s+/g, '').length;
 
+      // Independent Ruthless Editor pass (de-oiling subtraction & voice polishing)
+      const edited = await this.ctx.criticLinter.editChapterProse({
+        project,
+        snapshot: baseSnapshot,
+        preset,
+        beat: beatPlan,
+        draftTitle: rendered.title,
+        draftContent: rendered.content,
+        nextChapterNumber,
+        strictness: runtimeConfig.aiBlacklistStrictness,
+        signal,
+      });
+      steps.push(edited.telemetry);
+      editorSummary = edited.editorSummary;
+
+      // Full-chapter 3D Living Canon extraction & deterministic consistency verification
       const canonized = await this.ctx.canonSteward.extractAndCanonize({
         prevSnapshot: baseSnapshot,
         beat: beatPlan,
         screenwriterBrief,
-        chapterContent: rendered.content,
+        chapterContent: edited.content,
         nextChapterNumber,
         signal,
       });
-      steps.push(canonized.telemetry);
+      steps.push(...(canonized.telemetrySteps ?? [canonized.telemetry]));
 
+      // Deterministic lint & hard continuity gate
       const critic = await this.ctx.criticLinter.reviewChapter({
-        content: rendered.content,
+        content: edited.content,
         preset,
         strictness: runtimeConfig.aiBlacklistStrictness,
         continuityIssues: canonized.continuityErrors,
-        leakWarnings: rehearsal.leakWarnings,
+        leakWarnings,
         attempt,
+        skipLlmJudge: true,
         signal,
       });
       steps.push(critic.telemetry);
 
-      finalTitle = rendered.title;
-      finalContent = rendered.content;
-      finalHook = rendered.cliffhangerHook;
+      finalTitle = edited.title;
+      finalContent = edited.content;
+      finalHook = canonized.cliffhangerHook || rendered.cliffhangerHook;
       finalSnapshot = canonized.nextSnapshot;
       finalCriticReport = critic.report;
 
@@ -415,6 +532,26 @@ export class StoryCrewOrchestrator extends Service {
 
       ngRetries++;
       fixFeedback = critic.report.feedback;
+    }
+
+    // 4. Post-chapter isolated backstage secret diaries (if pre-rehearsal was skipped)
+    if (secretDiaries.length === 0) {
+      const diaryRes = await this.ctx.actorSandbox.generateSecretDiaries({
+        snapshot: finalSnapshot,
+        chapterContent: finalContent,
+        chapterNumber: nextChapterNumber,
+        povCharacterId: beatPlan.stickyNote.povCharacterId,
+        targetActorIds: beatPlan.focalActorIds,
+        signal,
+      });
+      secretDiaries = diaryRes.secretDiaries;
+      steps.push(...diaryRes.telemetrySteps);
+      if (diaryRes.leakWarnings.length > 0) {
+        finalCriticReport.continuityIssues = [
+          ...finalCriticReport.continuityIssues,
+          ...diaryRes.leakWarnings,
+        ];
+      }
     }
 
     const chapter: ChapterNode = {
@@ -429,12 +566,16 @@ export class StoryCrewOrchestrator extends Service {
       cliffhangerHook: finalHook,
       directorBeatSummary: beatPlan.beatSummary,
       screenwriterNotes: screenwriterBrief.notes,
-      rehearsalTurns: rehearsal.turns,
-      secretDiaries: rehearsal.secretDiaries,
+      rehearsalTurns: turns,
+      secretDiaries,
       criticReport: finalCriticReport,
       worldSnapshot: finalSnapshot,
       telemetry: aggregateTelemetry(steps, ngRetries),
       isPreproduced: false,
+      pipelineVersion,
+      stickyNote: beatPlan.stickyNote,
+      rawDraftWordCount,
+      editorSummary,
       createdAt: new Date().toISOString(),
     };
 
@@ -465,15 +606,19 @@ export class StoryCrewOrchestrator extends Service {
       chapter = this.ctx.lookAhead.claimReadyChapter(projectId, targetBranchId, parentChapterId);
     }
 
-    // 2. Cache miss -> run 6-plugin crew pipeline synchronously
+    // 2. Cache miss -> run Writer-Mind v2 crew pipeline synchronously (passing verbatim last 1000 chars of parent chapter!)
     if (!chapter) {
       const baseSnapshot = this.ctx.canon.getActiveSnapshot(projectId, targetBranchId);
+      const previousChapterTail = parentChapter?.content
+        ? parentChapter.content.slice(-1000)
+        : undefined;
       chapter = await this.runCrewPipeline({
         project,
         branchId: targetBranchId,
         baseSnapshot,
         parentChapterId,
         nextChapterNumber,
+        previousChapterTail,
       });
     }
 
@@ -506,6 +651,7 @@ export class StoryCrewOrchestrator extends Service {
           baseSnapshot: snap,
           parentChapterId: latestChapter.id,
           nextChapterNumber: latestChapter.chapterNumber + 1,
+          previousChapterTail: latestChapter.content.slice(-1000),
           signal,
         });
       },
@@ -564,6 +710,7 @@ export class StoryCrewOrchestrator extends Service {
         baseSnapshot,
         parentChapterId: current.parentChapterId,
         nextChapterNumber: current.chapterNumber,
+        previousChapterTail: prev?.content.slice(-1000),
       });
 
       this.ctx.canon.replaceHeadChapter(branchId, current.id, retakenChapter);
@@ -710,6 +857,7 @@ export const storyCrewBundlePlugin = {
   name: 'story-crew-bundle',
   inject: ['canon', 'modelRouter', 'lookAhead', 'pluginRegistry'] as const,
   async apply(ctx: Context): Promise<void> {
+    await ctx.plugin(primingAssistantPlugin);
     await ctx.plugin(dnaDecoderPlugin);
     await ctx.plugin(directorPlugin);
     await ctx.plugin(screenwriterPlugin);
@@ -721,6 +869,7 @@ export const storyCrewBundlePlugin = {
         'canon',
         'modelRouter',
         'lookAhead',
+        'primingAssistant',
         'dnaDecoder',
         'director',
         'screenwriter',

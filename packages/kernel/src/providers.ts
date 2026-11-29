@@ -33,22 +33,45 @@ export interface ProviderTestResult {
   message: string;
 }
 
-function estimateTokens(text: string): number {
+/**
+ * Custom pluggable LLM invoker used by `agent_bridge` (Subagent-as-API testing)
+ * or custom test harnesses. Runs through the exact same strict validation,
+ * Prefix-Cache tracking, and telemetry path as real cloud APIs (`usedStandIn: false`).
+ */
+export type CustomModelInvoker = (
+  req: ModelInvocationRequest,
+  route: { providerId: string; model: string },
+) => Promise<{
+  text: string;
+  model?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheHitTokens?: number;
+  latencyMs?: number;
+}>;
+
+export function estimateTokens(text: string): number {
   if (!text) return 0;
-  // Rough mixed CJK + ASCII heuristic (~1.5 chars per token for Chinese prose)
+  // Rough mixed CJK + ASCII heuristic (~1.6 chars per token for Chinese prose)
   return Math.max(1, Math.ceil(text.length / 1.6));
 }
 
-function estimateCostCny(
+export function estimateCostCny(
   providerType: ModelProviderType,
   inputTokens: number,
   outputTokens: number,
   cacheHit: boolean,
+  actualCacheHitTokens?: number,
 ): number {
-  if (providerType === 'standin') return 0;
+  if (providerType === 'standin' || providerType === 'agent_bridge') return 0;
   // DeepSeek-class approximate pricing: ¥1/1M cached input, ¥2/1M uncached input, ¥8/1M output
-  const inputRate = cacheHit ? 0.000001 : 0.000002;
   const outputRate = 0.000008;
+  if (typeof actualCacheHitTokens === 'number' && actualCacheHitTokens >= 0) {
+    const cached = Math.min(inputTokens, actualCacheHitTokens);
+    const uncached = Math.max(0, inputTokens - cached);
+    return Number((cached * 0.000001 + uncached * 0.000002 + outputTokens * outputRate).toFixed(5));
+  }
+  const inputRate = cacheHit ? 0.000001 : 0.000002;
   return Number((inputTokens * inputRate + outputTokens * outputRate).toFixed(5));
 }
 
@@ -137,13 +160,18 @@ export async function invokeOpenAICompat(
         };
 
         const text = data.choices?.[0]?.message?.content?.trim() ?? '';
+        if (!text) {
+          throw new Error(`模型 "${model}" 返回了空响应内容（plugin=${req.pluginId}）`);
+        }
         const inputTokens =
           data.usage?.prompt_tokens ?? estimateTokens(req.stablePrefixPrompt + req.dynamicUserPrompt);
         const outputTokens = data.usage?.completion_tokens ?? estimateTokens(text);
-        const actualCacheHit =
+        const actualCacheHitTokens =
           typeof data.usage?.prompt_cache_hit_tokens === 'number'
-            ? data.usage.prompt_cache_hit_tokens > 0
-            : cacheHit;
+            ? data.usage.prompt_cache_hit_tokens
+            : undefined;
+        const actualCacheHit =
+          typeof actualCacheHitTokens === 'number' ? actualCacheHitTokens > 0 : cacheHit;
 
         return {
           usedStandIn: false,
@@ -157,7 +185,14 @@ export async function invokeOpenAICompat(
             inputTokensEst: inputTokens,
             outputTokensEst: outputTokens,
             prefixCacheHitEst: actualCacheHit,
-            costCnyEst: estimateCostCny('openai_compat', inputTokens, outputTokens, actualCacheHit),
+            actualCacheHitTokens,
+            costCnyEst: estimateCostCny(
+              'openai_compat',
+              inputTokens,
+              outputTokens,
+              actualCacheHit,
+              actualCacheHitTokens,
+            ),
           },
         };
       } finally {
@@ -234,6 +269,44 @@ export async function invokeDshSdk(
       outputTokensEst: outputTokens,
       prefixCacheHitEst: cacheHit,
       costCnyEst: estimateCostCny('dsh_sdk', inputTokens, outputTokens, cacheHit),
+    },
+  };
+}
+
+export async function invokeAgentBridge(
+  invoker: CustomModelInvoker,
+  provider: ProviderEndpointConfig,
+  model: string,
+  req: ModelInvocationRequest,
+  cacheTracker: PrefixCacheTracker,
+): Promise<ModelInvocationResult> {
+  const startedAt = Date.now();
+  const cacheHit = cacheTracker.checkAndRecord(req.stablePrefixPrompt, req.enablePrefixCache);
+  const res = await invoker(req, { providerId: provider.id, model });
+  const text = (res.text || '').trim();
+  if (!text) {
+    throw new Error(`agent_bridge 返回了空响应内容（plugin=${req.pluginId}）`);
+  }
+  const inputTokens =
+    res.inputTokens ?? estimateTokens(req.stablePrefixPrompt + req.dynamicUserPrompt);
+  const outputTokens = res.outputTokens ?? estimateTokens(text);
+  const actualCacheHit =
+    typeof res.cacheHitTokens === 'number' ? res.cacheHitTokens > 0 : cacheHit;
+
+  return {
+    usedStandIn: false,
+    text,
+    telemetry: {
+      pluginId: req.pluginId,
+      role: req.role,
+      providerType: 'agent_bridge',
+      model: res.model || model,
+      latencyMs: res.latencyMs ?? Date.now() - startedAt,
+      inputTokensEst: inputTokens,
+      outputTokensEst: outputTokens,
+      prefixCacheHitEst: actualCacheHit,
+      actualCacheHitTokens: res.cacheHitTokens,
+      costCnyEst: 0,
     },
   };
 }

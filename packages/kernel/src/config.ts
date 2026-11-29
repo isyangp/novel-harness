@@ -7,6 +7,7 @@ import type {
 
 export const ALL_CREW_ROLES: CrewRole[] = [
   'dna_decoder',
+  'priming_assistant',
   'director',
   'screenwriter',
   'actor_sandbox',
@@ -16,13 +17,14 @@ export const ALL_CREW_ROLES: CrewRole[] = [
 ];
 
 export const CREW_ROLE_LABELS: Record<CrewRole, { title: string; tier: 'creative' | 'fast'; desc: string }> = {
-  dna_decoder: { title: 'DNA 逆向解析师', tier: 'creative', desc: '提炼名作情绪毒药、爽点锚点与世界骨架' },
-  director: { title: '总导演', tier: 'creative', desc: '三版试片视角策划、节奏钩子与改戏指令调度' },
-  screenwriter: { title: '编剧', tier: 'fast', desc: '伏笔账本追踪、空投名场面铺垫与节拍设计' },
-  actor_sandbox: { title: '演员隔离排练室', tier: 'creative', desc: '角色信息隔离潜台词对戏与片场秘密日记' },
-  canon_steward: { title: '场务 / 服化道状态官', tier: 'fast', desc: '确定性世界状态机更新与道具伤势记账' },
-  prose_renderer: { title: '执笔渲染师', tier: 'creative', desc: '将排练实录渲染为沉浸网文正文' },
-  critic_linter: { title: '毒舌审片官', tier: 'fast', desc: 'AI 套话黑名单门禁与连贯性 NG 打回' },
+  dna_decoder: { title: '书魂策划师', tier: 'creative', desc: '提炼前台极简书魂引子与后台故事/情感/世界构想骨架' },
+  priming_assistant: { title: '备戏策划 / 导演助理', tier: 'creative', desc: '动态为演员与主笔准备候场默戏切片、全息活人档案与原声台词标本' },
+  director: { title: '作家大脑总编 / 总导演', tier: 'creative', desc: '三版试片策划与双轨波浪轻定调（半页纸便利贴 + 按需排练开关）' },
+  screenwriter: { title: '编剧与账本统筹', tier: 'fast', desc: '扫描伏笔、情感锚点、未清偿债务与空投名场面' },
+  actor_sandbox: { title: '演员隔离排练室', tier: 'creative', desc: '按需触发强信息差对戏排练，并生成角色隐藏内心花絮' },
+  canon_steward: { title: '场务 / 三维账本官', tier: 'fast', desc: '全章状态机提取（战力规则/情感锚点/未清偿债/道具伤势）与防崩校验' },
+  prose_renderer: { title: '主笔（整章沉浸直出）', tier: 'creative', desc: '解除 JSON 束缚，携原文浸润前缀与上章尾段一气呵成写完整章' },
+  critic_linter: { title: '毒舌去油编辑', tier: 'creative', desc: '独立去油减法精修（杀文学腔/段末总结/塑料台词）+ 黑名单体检指标' },
 };
 
 export function createDefaultProviders(): ProviderEndpointConfig[] {
@@ -64,24 +66,34 @@ export function createDefaultProviders(): ProviderEndpointConfig[] {
       enabled: true,
       notes: '通过 @deepseek-ai/dsh-sdk-client 经 stdio JSON-RPC 驱动本机 DeepSeek Harness 无头运行时。',
     },
+    {
+      id: 'agent_bridge',
+      name: '子 Agent 仿真 API 桥接（零 API 费全链路验测）',
+      type: 'agent_bridge',
+      defaultModel: 'subagent-api-bridge',
+      enabled: true,
+      notes: '开发验证专用通道：100% 走真实非降级代码链路与严格校验，由外部子 Agent 充当模型 API 响应，零云端 API 费用。',
+    },
   ];
 }
 
 export function createDefaultRoleRoutes(providerId = 'standin', model = 'standin-director-v1'): Record<CrewRole, RoleModelRoute> {
   return {
     dna_decoder: { role: 'dna_decoder', providerId, model, temperature: 0.7, enablePrefixCache: true },
-    director: { role: 'director', providerId, model, temperature: 0.8, enablePrefixCache: true },
-    screenwriter: { role: 'screenwriter', providerId, model, temperature: 0.5, enablePrefixCache: true },
+    priming_assistant: { role: 'priming_assistant', providerId, model, temperature: 0.75, enablePrefixCache: true },
+    director: { role: 'director', providerId, model, temperature: 0.65, enablePrefixCache: true },
+    screenwriter: { role: 'screenwriter', providerId, model, temperature: 0.4, enablePrefixCache: true },
     actor_sandbox: { role: 'actor_sandbox', providerId, model, temperature: 0.85, enablePrefixCache: true },
     canon_steward: { role: 'canon_steward', providerId, model, temperature: 0.2, enablePrefixCache: true },
-    prose_renderer: { role: 'prose_renderer', providerId, model, temperature: 0.85, enablePrefixCache: true },
-    critic_linter: { role: 'critic_linter', providerId, model, temperature: 0.2, enablePrefixCache: true },
+    prose_renderer: { role: 'prose_renderer', providerId, model, temperature: 0.88, enablePrefixCache: true },
+    critic_linter: { role: 'critic_linter', providerId, model, temperature: 0.35, enablePrefixCache: true },
   };
 }
 
 export function createDefaultHarnessConfig(): HarnessRuntimeConfig {
   return {
     activeMode: 'standin',
+    pipelineVersion: 'v2',
     providers: createDefaultProviders(),
     roleRoutes: createDefaultRoleRoutes('standin', 'standin-director-v1'),
     maxNgRetries: 2,

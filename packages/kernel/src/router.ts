@@ -8,9 +8,11 @@ import type {
 import { createDefaultHarnessConfig } from './config.js';
 import {
   buildStandInResult,
+  invokeAgentBridge,
   invokeDshSdk,
   invokeOpenAICompat,
   PrefixCacheTracker,
+  type CustomModelInvoker,
   type ModelInvocationRequest,
   type ModelInvocationResult,
   type ProviderTestResult,
@@ -26,12 +28,22 @@ export class ModelRouterService extends Service {
   private config: HarnessRuntimeConfig;
   private readonly cacheTracker = new PrefixCacheTracker();
   private readonly store?: CanonStore;
+  private customInvoker: CustomModelInvoker | null = null;
 
   constructor(ctx: Context, store?: CanonStore) {
     super(ctx, 'modelRouter');
     this.store = store;
     const persisted = store?.getRuntimeConfig();
     this.config = persisted ? this.mergeWithDefaults(persisted) : createDefaultHarnessConfig();
+  }
+
+  /**
+   * Registers an in-process custom model invoker (e.g. Subagent-as-API bridge or test double).
+   * When activeMode / role route points to `agent_bridge`, calls go through this invoker
+   * with `usedStandIn: false` so every strict real-API check executes authentically.
+   */
+  setCustomInvoker(invoker: CustomModelInvoker | null): void {
+    this.customInvoker = invoker;
   }
 
   private mergeWithDefaults(saved: HarnessRuntimeConfig): HarnessRuntimeConfig {
@@ -69,6 +81,7 @@ export class ModelRouterService extends Service {
     const next = structuredClone(this.config);
 
     if (patch.activeMode) next.activeMode = patch.activeMode;
+    if (patch.pipelineVersion) next.pipelineVersion = patch.pipelineVersion;
     if (typeof patch.maxNgRetries === 'number') {
       next.maxNgRetries = Math.max(0, Math.min(5, Math.floor(patch.maxNgRetries)));
     }
@@ -171,8 +184,24 @@ export class ModelRouterService extends Service {
       signal: req.signal,
     };
 
-    if (!provider || provider.type === 'standin') {
+    if (!provider) {
+      if (this.config.activeMode === 'standin') {
+        return buildStandInResult(fullReq, route.model, this.cacheTracker, req.standInOutputHint);
+      }
+      throw new Error(`未找到角色 "${req.role}" 对应的模型后端 "${route.providerId}"，禁止静默降级为替身模板`);
+    }
+
+    if (provider.type === 'standin') {
       return buildStandInResult(fullReq, route.model, this.cacheTracker, req.standInOutputHint);
+    }
+
+    if (provider.type === 'agent_bridge') {
+      if (!this.customInvoker) {
+        throw new Error(
+          `当前路由指向 agent_bridge，但尚未注册 customInvoker（请通过测试桥接脚本挂载或切换到 deepseek / standin）`,
+        );
+      }
+      return invokeAgentBridge(this.customInvoker, provider, route.model, fullReq, this.cacheTracker);
     }
 
     if (provider.type === 'openai_compat') {
@@ -183,7 +212,7 @@ export class ModelRouterService extends Service {
       return invokeDshSdk(provider, route.model, fullReq, this.cacheTracker);
     }
 
-    return buildStandInResult(fullReq, route.model, this.cacheTracker, req.standInOutputHint);
+    throw new Error(`不支持的模型后端类型 "${provider.type}"（禁止静默降级）`);
   }
 
   async testProviderConnection(providerId: string): Promise<ProviderTestResult> {
@@ -206,6 +235,18 @@ export class ModelRouterService extends Service {
         type: 'standin',
         latencyMs: 4,
         message: '横店走位替身引擎就绪（离线零成本全链路验证模式）',
+      };
+    }
+
+    if (provider.type === 'agent_bridge') {
+      return {
+        ok: Boolean(this.customInvoker),
+        providerId,
+        type: 'agent_bridge',
+        latencyMs: 1,
+        message: this.customInvoker
+          ? '子 Agent 仿真 API 桥接已挂载就绪（零 API 成本全链路验测）'
+          : '子 Agent 仿真 API 桥接未挂载（请通过 sample:v2 桥接脚本启动）',
       };
     }
 
