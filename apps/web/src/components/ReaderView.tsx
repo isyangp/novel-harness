@@ -1,579 +1,745 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
-  CrewPreset,
-  LookAheadJobStatus,
+  CharacterSecretDiary,
+  PresentationMode,
   ProjectDetailResponse,
 } from '@novel-harness/contracts';
 import {
   ArrowLeft,
-  ChevronRight,
-  Film,
+  ArrowRight,
+  BookMarked,
+  Feather,
   GitBranch,
-  Moon,
-  Radio,
+  MoreHorizontal,
+  SlidersHorizontal,
   Sparkles,
-  Sun,
-  Theater,
+  Square,
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import { BackstageDrawer } from './BackstageDrawer';
+import { AuthorNotebookDrawer } from './AuthorNotebookDrawer';
 
 interface Props {
   detail: ProjectDetailResponse;
-  presets: CrewPreset[];
+  rootMode: boolean;
+  theme: 'paper' | 'charcoal';
+  fontSize: number;
+  autoStreamFirstChapter?: boolean;
+  onFirstChapterStreamHandled?: () => void;
   onBackLobby: () => void;
   onUpdated: (next: ProjectDetailResponse) => void;
-  onOpenStudioConsole: () => void;
+  onToggleTheme: (t: 'paper' | 'charcoal') => void;
+  onChangeFontSize: (s: number) => void;
+  onToggleRootMode: (next: boolean) => void;
+  onOpenEngineConsole: () => void;
   onNotify: (msg: string) => void;
 }
 
-const QUICK_MOOD_BUTTONS = [
-  { label: '这段太好嗑，加戏展开', instruction: '放大主角与核心红颜/宿敌之间的情绪拉扯与潜台词细节，让好嗑的张力彻底拉满。' },
-  { label: '太便宜反派，重拍打脸', instruction: '不要轻放反派，安排干净利落的智谋与实力双重反杀，让对手当众吃瘪失态。' },
-  { label: '别发刀了，救一下', instruction: '手下留情，避免核心角色遭受不可逆悲剧，在危机里埋下绝地转机与暖心守护。' },
-  { label: '节奏有点水，加快推进', instruction: '砍掉寒暄过渡，立刻推进主线秘密揭晓或高燃名场面冲突，加大单章信息密度。' },
-];
+function splitStreamMarkdown(raw: string): { title: string; paragraphs: string[] } {
+  const cleaned = raw.replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/i, '').trimStart();
+  const lines = cleaned.split('\n');
+  let title = '';
+  let bodyStart = 0;
+
+  for (let i = 0; i < Math.min(3, lines.length); i++) {
+    const t = lines[i].trim();
+    if (!t) continue;
+    const h = t.match(/^#{1,3}\s+(.+)$/);
+    if (h) {
+      title = h[1].trim();
+      bodyStart = i + 1;
+      break;
+    }
+    if (/^第[\d一二三四五六七八九十百千]+章/.test(t) && t.length <= 36) {
+      title = t;
+      bodyStart = i + 1;
+      break;
+    }
+    break;
+  }
+
+  const body = lines.slice(bodyStart).join('\n').trim();
+  const paragraphs = body
+    .split(/\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  return { title, paragraphs };
+}
 
 export const ReaderView: React.FC<Props> = ({
   detail,
-  presets,
+  rootMode,
+  theme,
+  fontSize,
+  autoStreamFirstChapter,
+  onFirstChapterStreamHandled,
   onBackLobby,
   onUpdated,
-  onOpenStudioConsole,
+  onToggleTheme,
+  onChangeFontSize,
+  onToggleRootMode,
+  onOpenEngineConsole,
   onNotify,
 }) => {
-  const chapters = detail.chapters;
-  const [selectedIndex, setSelectedIndex] = useState(() => Math.max(0, chapters.length - 1));
-  const [theme, setTheme] = useState<'paper' | 'night'>('paper');
-  const [fontSize, setFontSize] = useState(19);
-  const [showBackstage, setShowBackstage] = useState(false);
-  const [showDiaries, setShowDiaries] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(Math.max(0, detail.chapters.length - 1));
+  const [streaming, setStreaming] = useState(false);
+  const [streamRawText, setStreamRawText] = useState('');
+  const abortRef = useRef<AbortController | null>(null);
 
-  // Walkie-Talkie state
-  const [noteInput, setNoteInput] = useState('');
-  const [selectedExcerpt, setSelectedExcerpt] = useState('');
-  const [sendingNote, setSendingNote] = useState(false);
-  const [turningPage, setTurningPage] = useState(false);
+  const [lookAheadReady, setLookAheadReady] = useState(detail.lookAhead?.status === 'ready');
+  const [showSettings, setShowSettings] = useState(false);
+  const [showNotebook, setShowNotebook] = useState(false);
 
-  // Parallel Universe Fork modal
+  // Quiet Reader Note slip
+  const [showNoteSlip, setShowNoteSlip] = useState(false);
+  const [noteText, setNoteText] = useState('');
+  const [selectedExcerpt, setSelectedExcerpt] = useState<string | undefined>(undefined);
+  const [submittingNote, setSubmittingNote] = useState(false);
+
+  // Text selection floating pill
+  const [selectionPill, setSelectionPill] = useState<{
+    text: string;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  // "如果当初" Parallel Universe Fork modal
   const [showForkModal, setShowForkModal] = useState(false);
-  const [forkName, setForkName] = useState('');
   const [forkHypothesis, setForkHypothesis] = useState('');
   const [forking, setForking] = useState(false);
 
-  // Look-ahead live status polling while reading latest chapter
-  const [lookAhead, setLookAhead] = useState<LookAheadJobStatus>(detail.lookAhead);
+  // Root-only on-demand Actor Whispers (`ext-offstage-actor`)
+  const [whisperCache, setWhisperCache] = useState<Record<string, CharacterSecretDiary[]>>({});
+  const [loadingWhisper, setLoadingWhisper] = useState(false);
+  const [showWhispers, setShowWhispers] = useState(false);
+
+  const [scrolled, setScrolled] = useState(false);
+  const mode: PresentationMode = rootMode ? 'root' : 'reader';
 
   useEffect(() => {
-    setLookAhead(detail.lookAhead);
-  }, [detail.lookAhead]);
+    const onScroll = () => setScrolled(window.scrollY > 24);
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
 
   useEffect(() => {
-    if (selectedIndex >= chapters.length && chapters.length > 0) {
-      setSelectedIndex(chapters.length - 1);
+    if (activeIndex >= detail.chapters.length && detail.chapters.length > 0) {
+      setActiveIndex(detail.chapters.length - 1);
     }
-  }, [chapters.length, selectedIndex]);
+  }, [detail.chapters.length, activeIndex]);
 
+  // Poll LookAhead quietly when reading the latest chapter
   useEffect(() => {
-    if (lookAhead.status !== 'producing' && lookAhead.status !== 'queued') return;
-    const timer = setInterval(async () => {
+    if (streaming || detail.chapters.length === 0) return;
+    let alive = true;
+    const poll = async () => {
       try {
         const res = await api.getLookAhead(detail.project.id);
-        setLookAhead(res.lookAhead);
+        if (alive) {
+          setLookAheadReady(res.lookAhead.status === 'ready');
+        }
       } catch {
-        // ignore transient poll errors
+        // Silent background check
       }
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [detail.project.id, lookAhead.status]);
+    };
+    void poll();
+    const timer = setInterval(poll, 3500);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [detail.project.id, detail.chapters.length, streaming]);
 
-  const currentChapter = chapters[selectedIndex];
-  const isLatestChapter = selectedIndex === chapters.length - 1;
-  const activeBranch = detail.branches.find((b) => b.id === detail.project.activeBranchId);
+  const handleStreamNext = useCallback(
+    async (branchIdOverride?: string) => {
+      if (streaming) return;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setStreaming(true);
+      setStreamRawText('');
+      setShowWhispers(false);
 
-  const handleTextSelection = () => {
-    const sel = window.getSelection()?.toString().trim() || '';
-    if (sel.length >= 6 && sel.length <= 160) {
-      setSelectedExcerpt(sel);
-    }
-  };
-
-  const handleNextChapter = async () => {
-    if (!isLatestChapter) {
-      setSelectedIndex((i) => Math.min(chapters.length - 1, i + 1));
-      setShowDiaries(false);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      return;
-    }
-
-    setTurningPage(true);
-    try {
-      const started = performance.now();
-      const res = await api.nextChapter(detail.project.id, detail.project.activeBranchId);
-      const elapsed = Math.round(performance.now() - started);
-      onUpdated(res.detail);
-      setSelectedIndex(res.detail.chapters.length - 1);
-      setShowDiaries(false);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      if (res.chapter.isPreproduced) {
-        onNotify(`✨ 预拍命中！第 ${res.chapter.chapterNumber} 章秒开（${elapsed}ms）`);
+      try {
+        await api.streamNextChapter(detail.project.id, {
+          branchId: branchIdOverride || detail.project.activeBranchId,
+          mode,
+          signal: controller.signal,
+          onToken: (chunk) => {
+            setStreamRawText((prev) => prev + chunk);
+          },
+          onDone: ({ detail: nextDetail }) => {
+            onUpdated(nextDetail);
+            setActiveIndex(Math.max(0, nextDetail.chapters.length - 1));
+            setStreamRawText('');
+            setLookAheadReady(nextDetail.lookAhead?.status === 'ready');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          },
+        });
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          onNotify(err instanceof Error ? err.message : '生成中断，请稍后重试');
+        }
+      } finally {
+        setStreaming(false);
+        abortRef.current = null;
       }
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : '生成下一章失败');
-    } finally {
-      setTurningPage(false);
-    }
-  };
+    },
+    [detail.project.id, detail.project.activeBranchId, mode, onNotify, onUpdated, streaming],
+  );
 
-  const handleSendDirective = async (opts: {
-    kind: 'quick_button' | 'free_note' | 'paragraph_note';
-    label?: string;
-    instruction: string;
-    retakeCurrentChapter?: boolean;
-  }) => {
-    if (!opts.instruction.trim()) return;
-    setSendingNote(true);
-    try {
-      const res = await api.sendDirective(detail.project.id, {
-        branchId: detail.project.activeBranchId,
-        kind: opts.kind,
-        label: opts.label,
-        instruction: opts.instruction.trim(),
-        selectedExcerpt: selectedExcerpt || undefined,
-        retakeCurrentChapter: opts.retakeCurrentChapter,
+  // Auto-stream Chapter 1 cleanly when entering directly from Empathy Intake!
+  const autoTriggeredRef = useRef(false);
+  useEffect(() => {
+    if (
+      autoStreamFirstChapter &&
+      detail.chapters.length === 0 &&
+      !streaming &&
+      !autoTriggeredRef.current
+    ) {
+      autoTriggeredRef.current = true;
+      onFirstChapterStreamHandled?.();
+      void handleStreamNext();
+    }
+  }, [
+    autoStreamFirstChapter,
+    detail.chapters.length,
+    streaming,
+    handleStreamNext,
+    onFirstChapterStreamHandled,
+  ]);
+
+  // Text selection listener inside prose body
+  const handleMouseUpProse = () => {
+    const sel = window.getSelection();
+    const txt = sel?.toString().trim() ?? '';
+    if (txt.length >= 6 && txt.length <= 160 && sel && sel.rangeCount > 0) {
+      const rect = sel.getRangeAt(0).getBoundingClientRect();
+      setSelectionPill({
+        text: txt,
+        x: rect.left + rect.width / 2,
+        y: Math.max(54, rect.top - 10),
       });
-      onUpdated(res.detail);
-      setNoteInput('');
-      setSelectedExcerpt('');
-      onNotify(
-        opts.retakeCurrentChapter
-          ? '🎬 导演已按新指令当场重拍本章！'
-          : '🎙️ 指令已送达片场对讲机：旧预拍已作废，剧组正按新要求重排下一章',
+    } else {
+      setSelectionPill(null);
+    }
+  };
+
+  const handleSendNote = async () => {
+    if (!noteText.trim() || submittingNote) return;
+    setSubmittingNote(true);
+    try {
+      const res = await api.submitReaderNote(
+        detail.project.id,
+        {
+          branchId: detail.project.activeBranchId,
+          note: noteText.trim(),
+          selectedExcerpt,
+        },
+        mode,
       );
+      onUpdated(res.detail);
+      setNoteText('');
+      setSelectedExcerpt(undefined);
+      setShowNoteSlip(false);
+      setLookAheadReady(false);
+      onNotify('轻纸条已递出，将在后续章节顺滑融入');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '发送指令失败');
+      onNotify(err instanceof Error ? err.message : '递纸条失败');
     } finally {
-      setSendingNote(false);
+      setSubmittingNote(false);
     }
   };
 
   const handleFork = async () => {
-    if (!currentChapter || !forkHypothesis.trim()) return;
+    const current = detail.chapters[activeIndex];
+    if (!current || !forkHypothesis.trim() || forking) return;
     setForking(true);
     try {
-      const res = await api.forkUniverse(detail.project.id, {
-        fromChapterId: currentChapter.id,
-        branchName: forkName.trim() || undefined,
-        hypothesis: forkHypothesis.trim(),
-        autoProduceFirstChapter: true,
-      });
+      const res = await api.forkUniverse(
+        detail.project.id,
+        {
+          fromChapterId: current.id,
+          hypothesis: forkHypothesis.trim(),
+          autoProduceFirstChapter: false,
+        },
+        mode,
+      );
       onUpdated(res.detail);
-      setSelectedIndex(res.detail.chapters.length - 1);
       setShowForkModal(false);
-      setForkName('');
       setForkHypothesis('');
-      setShowDiaries(false);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      onNotify(`🔀 平行宇宙「${res.branch.name}」已开启！世界状态精确倒带至第 ${currentChapter.chapterNumber} 章`);
+      onNotify(`已开启新线「${res.branch.name}」，正在续写分叉后的下一章…`);
+      void handleStreamNext(res.branch.id);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '平行宇宙分叉失败');
+      onNotify(err instanceof Error ? err.message : '平行分叉失败');
     } finally {
       setForking(false);
     }
   };
 
-  if (!currentChapter) {
-    return (
-      <div className="pilot-wrap" style={{ textAlign: 'center', paddingTop: 100 }}>
-        <p>该分支尚未开机拍摄章节。</p>
-        <button className="pill-btn primary" onClick={() => void handleNextChapter()}>
-          立刻开拍第一章
-        </button>
-      </div>
-    );
-  }
+  const handleSwitchBranch = async (branchId: string) => {
+    try {
+      const next = await api.switchBranch(detail.project.id, branchId, mode);
+      onUpdated(next);
+      setActiveIndex(Math.max(0, next.chapters.length - 1));
+      setShowWhispers(false);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '切换分支失败');
+    }
+  };
 
-  const paragraphs = currentChapter.content
-    .split(/\n{2,}/)
-    .map((p) => p.trim())
-    .filter(Boolean);
+  const handleLoadActorWhisper = async () => {
+    const current = detail.chapters[activeIndex];
+    if (!current || loadingWhisper) return;
+
+    if (showWhispers) {
+      setShowWhispers(false);
+      return;
+    }
+
+    const existing = whisperCache[current.id] ?? current.secretDiaries;
+    if (existing && existing.length > 0) {
+      setWhisperCache((prev) => ({ ...prev, [current.id]: existing }));
+      setShowWhispers(true);
+      return;
+    }
+
+    setLoadingWhisper(true);
+    try {
+      const res = await api.generateActorWhisper(detail.project.id, current.id);
+      setWhisperCache((prev) => ({ ...prev, [current.id]: res.diaries }));
+      setShowWhispers(true);
+      if (res.diaries.length === 0) {
+        onNotify('本章暂无可独立展开的配角心声');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '生成角色心声失败');
+    } finally {
+      setLoadingWhisper(false);
+    }
+  };
+
+  const currentChapter = detail.chapters[activeIndex] ?? null;
+  const isOnLatestChapter = activeIndex >= detail.chapters.length - 1;
+  const streamParsed = streaming ? splitStreamMarkdown(streamRawText) : null;
+  const currentWhispers = currentChapter
+    ? whisperCache[currentChapter.id] ?? currentChapter.secretDiaries
+    : [];
 
   return (
-    <div className={`reader-shell ${theme}`}>
-      {/* Minimal Clean Reader Header */}
-      <header className="reader-nav">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <button className="reader-icon-btn" onClick={onBackLobby}>
-            <ArrowLeft size={14} /> 书架
-          </button>
-          <span style={{ fontWeight: 700, fontFamily: 'var(--font-serif)', fontSize: 15 }}>
-            {detail.project.title}
-          </span>
-          {activeBranch && (
-            <span
-              className="tag thrill"
-              style={{ cursor: 'pointer' }}
-              onClick={() => setShowBackstage(true)}
-              title="点击管理平行宇宙分支"
+    <div className="reader-page" onClick={() => showSettings && setShowSettings(false)}>
+      <header className={`reader-topbar ${scrolled ? 'scrolled' : ''}`}>
+        <button type="button" className="ghost-btn" onClick={onBackLobby}>
+          <ArrowLeft size={15} /> 书架
+        </button>
+
+        <div className="reader-center-nav">
+          {detail.chapters.length > 0 && (
+            <select
+              className="reader-select"
+              value={activeIndex}
+              onChange={(e) => {
+                setActiveIndex(Number(e.target.value));
+                setShowWhispers(false);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              aria-label="章节目录"
             >
-              <GitBranch size={11} style={{ marginRight: 3, verticalAlign: -1 }} />
-              {activeBranch.name}
-            </span>
+              {detail.chapters.map((ch, idx) => (
+                <option key={ch.id} value={idx}>
+                  {ch.title}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {detail.branches.length > 1 && (
+            <select
+              className="reader-select"
+              value={detail.project.activeBranchId}
+              onChange={(e) => void handleSwitchBranch(e.target.value)}
+              aria-label="平行分支"
+            >
+              {detail.branches.map((br) => (
+                <option key={br.id} value={br.id}>
+                  {br.name}
+                </option>
+              ))}
+            </select>
           )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <select
-            className="reader-icon-btn"
-            style={{ padding: '5px 10px' }}
-            value={selectedIndex}
-            onChange={(e) => {
-              setSelectedIndex(Number(e.target.value));
-              setShowDiaries(false);
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-          >
-            {chapters.map((ch, idx) => (
-              <option key={ch.id} value={idx} style={{ color: '#222' }}>
-                {ch.title}
-              </option>
-            ))}
-          </select>
+        <div className="header-actions" onClick={(e) => e.stopPropagation()}>
+          {rootMode && (
+            <>
+              <button
+                type="button"
+                className="ghost-btn bordered"
+                onClick={() => setShowNotebook(true)}
+              >
+                <BookMarked size={14} /> 手记
+              </button>
+              <button
+                type="button"
+                className="ghost-btn bordered"
+                onClick={onOpenEngineConsole}
+              >
+                <SlidersHorizontal size={14} /> 引擎
+              </button>
+            </>
+          )}
 
           <button
-            className="reader-icon-btn"
-            onClick={() => setFontSize((s) => Math.max(15, s - 1))}
-            title="缩小字号"
+            type="button"
+            className="ghost-btn"
+            aria-label="阅读设置"
+            onClick={() => setShowSettings((v) => !v)}
           >
-            A-
+            <MoreHorizontal size={17} />
           </button>
-          <button
-            className="reader-icon-btn"
-            onClick={() => setFontSize((s) => Math.min(25, s + 1))}
-            title="放大字号"
-          >
-            A+
-          </button>
-          <button
-            className="reader-icon-btn"
-            onClick={() => setTheme((t) => (t === 'paper' ? 'night' : 'paper'))}
-            title="切换宣纸/暗夜阅读模式"
-          >
-            {theme === 'paper' ? <Moon size={14} /> : <Sun size={14} />}
-          </button>
-          <button
-            className="reader-icon-btn"
-            onClick={() => setShowBackstage(true)}
-            style={{ fontWeight: 600 }}
-          >
-            <Film size={14} /> 剧组后台
-          </button>
+
+          {showSettings && (
+            <div className="settings-popover">
+              <div className="settings-row">
+                <span>纸色</span>
+                <div className="segmented">
+                  <button
+                    type="button"
+                    className={theme === 'paper' ? 'on' : ''}
+                    onClick={() => onToggleTheme('paper')}
+                  >
+                    宣纸
+                  </button>
+                  <button
+                    type="button"
+                    className={theme === 'charcoal' ? 'on' : ''}
+                    onClick={() => onToggleTheme('charcoal')}
+                  >
+                    深炭
+                  </button>
+                </div>
+              </div>
+
+              <div className="settings-row">
+                <span>字号</span>
+                <div className="segmented">
+                  {[
+                    { label: '小', size: 17 },
+                    { label: '中', size: 19 },
+                    { label: '大', size: 21 },
+                  ].map((opt) => (
+                    <button
+                      key={opt.size}
+                      type="button"
+                      className={fontSize === opt.size ? 'on' : ''}
+                      onClick={() => onChangeFontSize(opt.size)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="settings-divider" />
+
+              <div className="settings-row">
+                <div>
+                  <div style={{ color: 'var(--ink)' }}>Root 高级模式</div>
+                  <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 2 }}>
+                    解锁作者手记、引擎与角色心声
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={`switch-pill ${rootMode ? 'on' : ''}`}
+                  aria-label="切换 Root 高级模式"
+                  onClick={() => onToggleRootMode(!rootMode)}
+                >
+                  <span className="switch-knob" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </header>
 
-      {/* Pure Immersive Reading Column */}
-      <main className="reader-article" onMouseUp={handleTextSelection}>
-        <h1 className="chapter-heading">{currentChapter.title}</h1>
-        <div className="chapter-meta-line">
-          <span>{currentChapter.worldSnapshot.timelineLabel}</span>
-          <span>📍 {currentChapter.worldSnapshot.currentSceneLocation}</span>
-          <span>约 {currentChapter.wordCount} 字</span>
-          {currentChapter.isPreproduced && <span>⚡ 后台无感预拍命中</span>}
-        </div>
-
-        <div className="chapter-prose" style={{ fontSize }}>
-          {paragraphs.map((para, idx) =>
-            para === '***' || para === '---' ? (
-              <p key={idx} className="scene-break">
-                ✦ ✦ ✦
+      <article className="reader-column" onMouseUp={handleMouseUpProse}>
+        {/* Serene Title Epigraph Banner on Chapter 1 */}
+        {(activeIndex === 0 || detail.chapters.length === 0) && (
+          <div className="reader-epigraph-banner">
+            <h1 className="reader-book-title">{detail.project.title}</h1>
+            {(detail.project.epigraph || detail.project.prelude?.evocativeQuote) && (
+              <p className="reader-book-epigraph">
+                {detail.project.epigraph || detail.project.prelude?.evocativeQuote}
               </p>
-            ) : (
-              <p key={idx}>{para}</p>
-            ),
-          )}
-        </div>
+            )}
+          </div>
+        )}
 
-        <div className="cliffhanger-box">
-          <strong>下回暗涌：</strong>
-          {currentChapter.cliffhangerHook}
-        </div>
+        {/* Live SSE Streaming View */}
+        {streaming && (
+          <div>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                marginBottom: 24,
+              }}
+            >
+              <h2 className="chapter-heading" style={{ margin: 0 }}>
+                {streamParsed?.title || `第${detail.chapters.length + 1}章`}
+              </h2>
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => abortRef.current?.abort()}
+              >
+                <Square size={12} /> 暂停
+              </button>
+            </div>
 
-        {/* End-of-Chapter Producer Controls */}
-        <section className="producer-dock">
-          {/* Primary Next Chapter + Look-Ahead Status */}
-          <div className="dock-card next-chapter-bar">
-            <div>
-              {isLatestChapter ? (
-                lookAhead.status === 'ready' ? (
-                  <span className="lookahead-pill ready">
-                    <Sparkles size={13} /> 第 {currentChapter.chapterNumber + 1} 章已在后台预拍就绪 · 翻页秒开
-                  </span>
-                ) : lookAhead.status === 'producing' ? (
-                  <span className="lookahead-pill producing">
-                    <span className="spinner" /> 剧组正在后台悄悄排演第 {currentChapter.chapterNumber + 1} 章…
-                  </span>
-                ) : (
-                  <span style={{ fontSize: 12, opacity: 0.7 }}>
-                    点击右侧立即让 6 人剧组排演第 {currentChapter.chapterNumber + 1} 章
-                  </span>
-                )
+            <div className="prose-body" style={{ fontSize }}>
+              {streamParsed && streamParsed.paragraphs.length > 0 ? (
+                streamParsed.paragraphs.map((para, idx) => (
+                  <p key={idx}>
+                    {para}
+                    {idx === streamParsed.paragraphs.length - 1 && (
+                      <span className="stream-cursor" />
+                    )}
+                  </p>
+                ))
               ) : (
-                <span style={{ fontSize: 12, opacity: 0.7 }}>
-                  正在回看第 {currentChapter.chapterNumber} 章（共 {chapters.length} 章）
-                </span>
+                <p style={{ textIndent: 0, color: 'var(--ink-muted)' }}>
+                  <span className="spinner-ring" style={{ marginRight: 8, verticalAlign: -2 }} />
+                  正在提笔落墨…
+                </p>
               )}
             </div>
-
-            <div style={{ display: 'flex', gap: 10 }}>
-              <button
-                className="reader-icon-btn"
-                onClick={() => setShowForkModal(true)}
-                title="保留当前世界线，从本章结尾倒带分叉出平行宇宙"
-              >
-                <GitBranch size={14} /> 如果当初（在此分叉）
-              </button>
-              <button
-                className="pill-btn primary"
-                onClick={() => void handleNextChapter()}
-                disabled={turningPage}
-                style={{ padding: '10px 20px', fontSize: 14 }}
-              >
-                {turningPage ? <span className="spinner" /> : null}
-                {turningPage
-                  ? '剧组排演中...'
-                  : isLatestChapter
-                    ? `追更第 ${currentChapter.chapterNumber + 1} 章`
-                    : '下一章'}
-                <ChevronRight size={16} />
-              </button>
-            </div>
           </div>
+        )}
 
-          {/* Backstage Secret Diaries */}
-          <div className="dock-card">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Theater size={17} style={{ color: 'var(--accent-rose)' }} />
-                <strong>片场花絮 · 角色暗线内心日记</strong>
-                <span style={{ fontSize: 12, opacity: 0.65 }}>
-                  （演员隔离排演时未写入正文的真实心声）
-                </span>
-              </div>
-              <button
-                className="reader-icon-btn"
-                onClick={() => setShowDiaries((v) => !v)}
-              >
-                {showDiaries ? '收起花絮' : `解锁偷看 (${currentChapter.secretDiaries.length} 位角色)`}
-              </button>
+        {/* Empty first-chapter fallback if user cancelled initial stream */}
+        {!streaming && !currentChapter && (
+          <div style={{ textAlign: 'center', padding: '48px 0' }}>
+            <button type="button" className="accent-btn" onClick={() => void handleStreamNext()}>
+              翻开第一章 <ArrowRight size={14} />
+            </button>
+          </div>
+        )}
+
+        {/* Pure Chapter Reading Body */}
+        {!streaming && currentChapter && (
+          <div>
+            <h2 className="chapter-heading">{currentChapter.title}</h2>
+            <div className="prose-body" style={{ fontSize }}>
+              {currentChapter.content
+                .split(/\n+/)
+                .map((p) => p.trim())
+                .filter(Boolean)
+                .map((para, idx) => (
+                  <p key={idx}>{para}</p>
+                ))}
             </div>
 
-            {showDiaries && (
-              <div className="diary-grid">
-                {currentChapter.secretDiaries.map((diary) => (
-                  <div key={diary.actorId} className="diary-card">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                      <strong>
-                        {diary.actorName} · {diary.title}
-                      </strong>
-                      <span className="tag regret">{diary.mood}</span>
+            {/* Whisper-quiet Chapter Footer Microbar */}
+            <div className="chapter-microbar">
+              <div className="microbar-left">
+                <button
+                  type="button"
+                  className={`microbar-link ${showNoteSlip ? 'accent' : ''}`}
+                  onClick={() => {
+                    setSelectedExcerpt(undefined);
+                    setShowNoteSlip((v) => !v);
+                  }}
+                >
+                  <Feather size={14} /> 递纸条
+                </button>
+
+                <button
+                  type="button"
+                  className="microbar-link"
+                  onClick={() => setShowForkModal(true)}
+                >
+                  <GitBranch size={14} /> 如果当初
+                </button>
+
+                {/* Root-Only On-Demand Actor Whisper Button (100% hidden in Default Reader Mode!) */}
+                {rootMode && (
+                  <button
+                    type="button"
+                    className={`microbar-link ${showWhispers ? 'accent' : ''}`}
+                    disabled={loadingWhisper}
+                    onClick={() => void handleLoadActorWhisper()}
+                  >
+                    {loadingWhisper ? (
+                      <span className="spinner-ring" />
+                    ) : (
+                      <Sparkles size={14} />
+                    )}
+                    角色心声
+                  </button>
+                )}
+              </div>
+
+              <div>
+                {!isOnLatestChapter ? (
+                  <button
+                    type="button"
+                    className="next-chapter-btn"
+                    onClick={() => {
+                      setActiveIndex(activeIndex + 1);
+                      setShowWhispers(false);
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                  >
+                    下一章 <ArrowRight size={14} />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="next-chapter-btn"
+                    onClick={() => void handleStreamNext()}
+                  >
+                    {lookAheadReady && <span className="ready-dot" title="下一章已备好" />}
+                    下一章 <ArrowRight size={14} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Quiet Inline Reader Note Slip */}
+            {showNoteSlip && (
+              <div className="inline-slip">
+                {selectedExcerpt && (
+                  <p className="inline-slip-quote">「{selectedExcerpt}」</p>
+                )}
+                <textarea
+                  value={noteText}
+                  onChange={(e) => setNoteText(e.target.value)}
+                  placeholder="写一句你想跟幕后说的话，例如：接下来让老陈头露一手暗中本事，或者把节奏放慢一点…"
+                  disabled={submittingNote}
+                />
+                <div className="inline-slip-footer">
+                  <span>以故事自然逻辑为先，在后续 1~3 章柔和长出</span>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={() => {
+                        setShowNoteSlip(false);
+                        setSelectedExcerpt(undefined);
+                      }}
+                    >
+                      收起
+                    </button>
+                    <button
+                      type="button"
+                      className="accent-btn"
+                      style={{ padding: '6px 16px', fontSize: 13 }}
+                      disabled={!noteText.trim() || submittingNote}
+                      onClick={() => void handleSendNote()}
+                    >
+                      {submittingNote ? '递出中…' : '轻递纸条'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Root-Only On-Demand Character Whispers */}
+            {rootMode && showWhispers && currentWhispers.length > 0 && (
+              <div className="whisper-cards">
+                {currentWhispers.map((d, idx) => (
+                  <div key={`${d.actorId}_${idx}`} className="whisper-card">
+                    <div className="whisper-card-head">
+                      <span>{d.title || `${d.actorName} · 镜头之外`}</span>
+                      <span>{d.mood}</span>
                     </div>
-                    <p style={{ margin: 0, fontSize: 14, lineHeight: 1.75, fontFamily: 'var(--font-serif)' }}>
-                      {diary.entry}
-                    </p>
+                    <p className="whisper-card-body">{d.entry}</p>
                   </div>
                 ))}
               </div>
             )}
           </div>
+        )}
+      </article>
 
-          {/* Walkie-Talkie Quick Tweaks */}
-          <div className="dock-card">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-              <Radio size={16} style={{ color: 'var(--accent-ember)' }} />
-              <strong>片场对讲机 · 出品人随手点菜</strong>
-              <span style={{ fontSize: 12, opacity: 0.65 }}>
-                （随时指挥下一章走向，或让剧组重拍本章）
-              </span>
-            </div>
-
-            {selectedExcerpt && (
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  padding: '8px 12px',
-                  borderRadius: 10,
-                  background: 'rgba(229, 169, 76, 0.14)',
-                  fontSize: 12,
-                  marginBottom: 10,
-                }}
-              >
-                <span>已引用划选段落：「{selectedExcerpt.slice(0, 50)}…」</span>
-                <button
-                  className="reader-icon-btn"
-                  style={{ padding: '2px 6px' }}
-                  onClick={() => setSelectedExcerpt('')}
-                >
-                  <X size={12} />
-                </button>
-              </div>
-            )}
-
-            <div className="walkie-chips">
-              {QUICK_MOOD_BUTTONS.map((btn) => (
-                <button
-                  key={btn.label}
-                  className="walkie-chip"
-                  disabled={sendingNote}
-                  onClick={() =>
-                    void handleSendDirective({
-                      kind: 'quick_button',
-                      label: btn.label,
-                      instruction: btn.instruction,
-                    })
-                  }
-                >
-                  {btn.label}
-                </button>
-              ))}
-            </div>
-
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <input
-                className="input-adaptive"
-                style={{ flex: 1, minWidth: 220 }}
-                value={noteInput}
-                onChange={(e) => setNoteInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && noteInput.trim()) {
-                    void handleSendDirective({
-                      kind: selectedExcerpt ? 'paragraph_note' : 'free_note',
-                      instruction: noteInput,
-                    });
-                  }
-                }}
-                placeholder="给导演递张大白话纸条（例如：下一章让女主偷偷听到男主当年离开的真相）…"
-              />
-              <button
-                className="pill-btn primary"
-                disabled={sendingNote || !noteInput.trim()}
-                onClick={() =>
-                  void handleSendDirective({
-                    kind: selectedExcerpt ? 'paragraph_note' : 'free_note',
-                    instruction: noteInput,
-                  })
-                }
-              >
-                {sendingNote ? <span className="spinner" /> : null}
-                递给下一章
-              </button>
-              {isLatestChapter && (
-                <button
-                  className="reader-icon-btn"
-                  disabled={sendingNote || !noteInput.trim()}
-                  onClick={() =>
-                    void handleSendDirective({
-                      kind: selectedExcerpt ? 'paragraph_note' : 'free_note',
-                      instruction: noteInput,
-                      retakeCurrentChapter: true,
-                    })
-                  }
-                >
-                  按此重拍本章
-                </button>
-              )}
-            </div>
-          </div>
-        </section>
-      </main>
-
-      {/* Floating Walkie-Talkie when user selects prose text */}
-      {selectedExcerpt && (
-        <div className="selection-float">
-          <Radio size={14} style={{ color: 'var(--accent-gold)' }} />
-          <span>已划选段落，直接到下方对讲机输入改戏指令</span>
-          <button
-            className="chip-btn"
-            onClick={() => {
-              document.querySelector('.walkie-chips')?.scrollIntoView({ behavior: 'smooth' });
-            }}
-          >
-            去递纸条
-          </button>
-          <button className="chip-btn" onClick={() => setSelectedExcerpt('')}>
-            <X size={12} />
-          </button>
-        </div>
+      {/* Floating Selection Pill */}
+      {selectionPill && (
+        <button
+          type="button"
+          className="selection-pill"
+          style={{ left: selectionPill.x, top: selectionPill.y }}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setSelectedExcerpt(selectionPill.text);
+            setShowNoteSlip(true);
+            setSelectionPill(null);
+          }}
+        >
+          <Feather size={12} /> 针对此处递句纸条
+        </button>
       )}
 
-      {/* Parallel Universe Fork Modal */}
-      {showForkModal && (
-        <div className="modal-backdrop" onClick={() => setShowForkModal(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-              <div>
-                <span className="tag thrill">平行宇宙倒带分叉</span>
-                <h2 style={{ margin: '8px 0 0', fontFamily: 'var(--font-serif)', fontSize: 22 }}>
-                  如果当初在第 {currentChapter.chapterNumber} 章末尾…
-                </h2>
-              </div>
-              <button className="pill-btn" onClick={() => setShowForkModal(false)}>
-                <X size={15} />
+      {/* Parallel Universe "如果当初" Modal */}
+      {showForkModal && currentChapter && (
+        <div className="backdrop" onClick={() => !forking && setShowForkModal(false)}>
+          <div className="modal-panel narrow" onClick={(e) => e.stopPropagation()}>
+            <div className="panel-head">
+              <h3 className="panel-title">如果当初</h3>
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => !forking && setShowForkModal(false)}
+              >
+                <X size={16} />
               </button>
             </div>
-            <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 0, lineHeight: 1.65 }}>
-              系统会完整保留「{activeBranch?.name}」，并把所有人物生死、道具、伤势与秘密账本精确倒带回第{' '}
-              {currentChapter.chapterNumber} 章完结快照，按你的新假设开启一条全新支线！
-            </p>
-            <div className="option-group">
-              <label className="option-label">平行宇宙名称（可选）</label>
-              <input
-                className="input-dark"
-                value={forkName}
-                onChange={(e) => setForkName(e.target.value)}
-                placeholder="例如：黑化掀桌线 / 当场坦白HE线"
-              />
-            </div>
-            <div className="option-group">
-              <label className="option-label">新的走向假设（必填）</label>
+            <div className="panel-body">
+              <p style={{ fontSize: 13, color: 'var(--ink-muted)', marginTop: 0, lineHeight: 1.7 }}>
+                从《{currentChapter.title}》之后开启一条平行时间线，原主线章节与手记保持纹丝不动。
+              </p>
+              <label className="field-label">你想让故事从这里转向哪里？</label>
               <textarea
-                className="textarea-dark"
+                className="field-textarea"
                 rows={3}
                 value={forkHypothesis}
                 onChange={(e) => setForkHypothesis(e.target.value)}
-                placeholder="例如：主角不再隐忍，当场掏出全部密账把反派逼入绝境，并顺势揭开当年救命真相！"
+                placeholder="例如：这一夜他没有选择隐忍退让，而是当场掀桌远走他乡…"
               />
             </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-              <button className="pill-btn" onClick={() => setShowForkModal(false)}>
+            <div className="panel-footer">
+              <button
+                type="button"
+                className="ghost-btn"
+                disabled={forking}
+                onClick={() => setShowForkModal(false)}
+              >
                 取消
               </button>
               <button
-                className="pill-btn primary"
-                disabled={forking || !forkHypothesis.trim()}
+                type="button"
+                className="accent-btn"
+                disabled={!forkHypothesis.trim() || forking}
                 onClick={() => void handleFork()}
               >
-                {forking ? <span className="spinner" /> : <GitBranch size={15} />}
-                {forking ? '正在开启平行宇宙...' : '开启平行宇宙并开拍新章 →'}
+                {forking ? '开辟分叉中…' : '开启平行线'}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Collapsible Showrunner Backstage Drawer */}
-      {showBackstage && (
-        <BackstageDrawer
-          detail={detail}
-          currentChapter={currentChapter}
-          presets={presets}
-          onClose={() => setShowBackstage(false)}
-          onUpdated={onUpdated}
-          onOpenStudioConsole={() => {
-            setShowBackstage(false);
-            onOpenStudioConsole();
+      {/* Root-Only Author's Notebook Drawer */}
+      {rootMode && showNotebook && (
+        <AuthorNotebookDrawer
+          projectId={detail.project.id}
+          branchId={detail.project.activeBranchId}
+          onClose={() => setShowNotebook(false)}
+          onSaved={() => {
+            setLookAheadReady(false);
+            onNotify('作者手记已保存至当前分支');
           }}
           onNotify={onNotify}
         />

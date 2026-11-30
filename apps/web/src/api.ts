@@ -1,20 +1,19 @@
 import type {
-  BookDnaCard,
   ChapterNode,
-  CharacterState,
+  CharacterSecretDiary,
   CrewPreset,
   CrewRole,
-  DirectorDirective,
+  EmpathyIntakeChoice,
+  EmpathyIntakeSession,
   HarnessRuntimeConfig,
   HookCard,
   LookAheadJobStatus,
-  PilotBatch,
+  PresentationMode,
   ProjectDetailResponse,
   RegisteredPluginInfo,
-  StepTelemetry,
   StoryBranch,
-  StoryCustomization,
   StoryProject,
+  StoryWorkspaceSnapshot,
 } from '@novel-harness/contracts';
 
 export interface CatalogResponse {
@@ -47,81 +46,118 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getCatalog: () => request<CatalogResponse>('/api/catalog'),
-  listProjects: () => request<{ projects: StoryProject[] }>('/api/projects'),
-  getProject: (id: string) => request<ProjectDetailResponse>(`/api/projects/${id}`),
+  listProjects: (mode: PresentationMode = 'reader') =>
+    request<{ projects: StoryProject[] }>(`/api/projects?mode=${mode}`),
+  getProject: (id: string, mode: PresentationMode = 'reader') =>
+    request<ProjectDetailResponse>(`/api/projects/${id}?mode=${mode}`),
   deleteProject: (id: string) =>
     request<{ deleted: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
 
-  decodeDna: (query: string) =>
-    request<{ dnaCard: BookDnaCard; telemetry: StepTelemetry }>('/api/dna/decode', {
+  // v3.0 Frontstage Empathy Intake
+  startIntake: (query: string) =>
+    request<{ session: EmpathyIntakeSession }>('/api/intake/start', {
       method: 'POST',
       body: JSON.stringify({ query }),
     }),
 
-  createFromHook: (payload: {
-    hookId: string;
-    customization?: Partial<StoryCustomization>;
-    title?: string;
+  commitIntake: (payload: {
+    sessionId?: string;
+    queryFallback?: string;
+    choices?: EmpathyIntakeChoice[];
+    skipAll?: boolean;
   }) =>
-    request<ProjectDetailResponse>('/api/projects/from-hook', {
+    request<{ project: StoryProject; detail: ProjectDetailResponse }>('/api/intake/commit', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  createFromDna: (payload: {
-    dnaCard: BookDnaCard;
-    customization?: Partial<StoryCustomization>;
-    title?: string;
-  }) =>
-    request<ProjectDetailResponse>('/api/projects/from-dna', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  reshootPilots: (projectId: string, feedback?: string) =>
-    request<{ batch: PilotBatch; detail: ProjectDetailResponse }>(
-      `/api/projects/${projectId}/pilots`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ feedback }),
-      },
-    ),
-
-  selectPilot: (projectId: string, pilotId: string) =>
-    request<ProjectDetailResponse>(`/api/projects/${projectId}/pilots/${pilotId}/select`, {
-      method: 'POST',
-    }),
-
-  nextChapter: (projectId: string, branchId?: string) =>
-    request<{ chapter: ChapterNode; detail: ProjectDetailResponse }>(
-      `/api/projects/${projectId}/chapters/next`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ branchId }),
-      },
-    ),
-
-  getLookAhead: (projectId: string) =>
-    request<{ lookAhead: LookAheadJobStatus }>(`/api/projects/${projectId}/lookahead`),
-
-  sendDirective: (
+  // v3.0 True SSE Streaming Chapter Generation
+  async streamNextChapter(
     projectId: string,
-    payload: {
+    params: {
       branchId?: string;
-      kind: DirectorDirective['kind'];
-      label?: string;
-      instruction: string;
-      selectedExcerpt?: string;
-      retakeCurrentChapter?: boolean;
+      mode?: PresentationMode;
+      signal?: AbortSignal;
+      onToken: (chunk: string) => void;
+      onDone: (payload: { chapter: ChapterNode; detail: ProjectDetailResponse }) => void;
     },
+  ): Promise<void> {
+    const mode = params.mode ?? 'reader';
+    const res = await fetch(`/api/projects/${projectId}/chapters/stream?mode=${mode}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({ branchId: params.branchId, mode }),
+      signal: params.signal,
+    });
+
+    if (!res.ok || !res.body) {
+      const errData = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errData.error || `流式生成失败 (${res.status})`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let currentEvent = 'message';
+    let doneReceived = false;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const frames = buffer.split('\n\n');
+      buffer = frames.pop() ?? '';
+
+      for (const frame of frames) {
+        let eventName = currentEvent;
+        let dataLine = '';
+        for (const line of frame.split('\n')) {
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLine += line.slice(5).trim();
+          }
+        }
+        if (!dataLine) continue;
+
+        const parsed = JSON.parse(dataLine) as Record<string, unknown>;
+        if (eventName === 'token' && typeof parsed.chunk === 'string') {
+          params.onToken(parsed.chunk);
+        } else if (eventName === 'done') {
+          doneReceived = true;
+          params.onDone(parsed as { chapter: ChapterNode; detail: ProjectDetailResponse });
+        } else if (eventName === 'error') {
+          throw new Error(typeof parsed.error === 'string' ? parsed.error : '生成中断');
+        }
+        currentEvent = 'message';
+      }
+    }
+
+    if (!doneReceived && !params.signal?.aborted) {
+      throw new Error('章节流提前结束，请重试');
+    }
+  },
+
+  // v3.0 Reader Light-Note Gravity Queue
+  submitReaderNote: (
+    projectId: string,
+    payload: { branchId?: string; note: string; selectedExcerpt?: string },
+    mode: PresentationMode = 'reader',
   ) =>
-    request<{ detail: ProjectDetailResponse; retakenChapter?: ChapterNode }>(
-      `/api/projects/${projectId}/directives`,
+    request<{ ok: boolean; detail: ProjectDetailResponse }>(
+      `/api/projects/${projectId}/notes?mode=${mode}`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
       },
     ),
+
+  getLookAhead: (projectId: string) =>
+    request<{ lookAhead: LookAheadJobStatus }>(`/api/projects/${projectId}/lookahead`),
 
   forkUniverse: (
     projectId: string,
@@ -131,38 +167,45 @@ export const api = {
       hypothesis: string;
       autoProduceFirstChapter?: boolean;
     },
+    mode: PresentationMode = 'reader',
   ) =>
     request<{ branch: StoryBranch; detail: ProjectDetailResponse }>(
-      `/api/projects/${projectId}/fork`,
+      `/api/projects/${projectId}/fork?mode=${mode}`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
       },
     ),
 
-  switchBranch: (projectId: string, branchId: string) =>
+  switchBranch: (projectId: string, branchId: string, mode: PresentationMode = 'reader') =>
     request<ProjectDetailResponse>(
-      `/api/projects/${projectId}/branches/${branchId}/switch`,
+      `/api/projects/${projectId}/branches/${branchId}/switch?mode=${mode}`,
       { method: 'POST' },
     ),
 
-  pinFutureBeat: (projectId: string, instruction: string, targetWithinChapters = 4) =>
-    request<ProjectDetailResponse>(`/api/projects/${projectId}/future-beats`, {
-      method: 'POST',
-      body: JSON.stringify({ instruction, targetWithinChapters }),
-    }),
+  // Root Mode Only APIs
+  getWorkspace: (projectId: string, branchId?: string) =>
+    request<{ branchId: string; workspace: StoryWorkspaceSnapshot }>(
+      `/api/projects/${projectId}/workspace${branchId ? `?branchId=${encodeURIComponent(branchId)}` : ''}`,
+    ),
 
-  patchCharacter: (projectId: string, charId: string, patch: Partial<CharacterState>) =>
-    request<ProjectDetailResponse>(`/api/projects/${projectId}/characters/${charId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ patch }),
-    }),
+  updateWorkspace: (
+    projectId: string,
+    payload: { branchId?: string; patch: Partial<StoryWorkspaceSnapshot> },
+  ) =>
+    request<{ branchId: string; workspace: StoryWorkspaceSnapshot; revision: number }>(
+      `/api/projects/${projectId}/workspace`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    ),
 
-  switchPreset: (projectId: string, presetId: string) =>
-    request<ProjectDetailResponse>(`/api/projects/${projectId}/preset`, {
-      method: 'POST',
-      body: JSON.stringify({ presetId }),
-    }),
+  generateActorWhisper: (projectId: string, chapterId: string) =>
+    request<{ diaries: CharacterSecretDiary[]; fromCache: boolean }>(
+      `/api/projects/${projectId}/chapters/${chapterId}/actor-whisper`,
+      { method: 'POST' },
+    ),
 
   updateRuntimeConfig: (config: Partial<HarnessRuntimeConfig>) =>
     request<{ runtimeConfig: HarnessRuntimeConfig }>('/api/runtime/config', {

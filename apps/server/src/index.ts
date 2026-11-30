@@ -6,8 +6,11 @@ import type {
   BookDnaCard,
   CharacterState,
   DirectorDirective,
+  EmpathyIntakeChoice,
   HarnessRuntimeConfig,
+  PresentationMode,
   StoryCustomization,
+  StoryWorkspaceSnapshot,
 } from '@novel-harness/contracts';
 import {
   CREW_PRESETS,
@@ -175,7 +178,39 @@ export async function createNovelHarnessServer(options?: {
         return;
       }
 
-      // ---- Book DNA Decoder ----
+      // ---- v3.0 Frontstage Empathy Intake (Give Anything -> 1~2 Step Projective Intake -> 01_soul.md) ----
+      if (method === 'POST' && pathname === '/api/intake/start') {
+        const body = await readJsonBody<{ query: string }>(req);
+        if (!body.query?.trim()) {
+          sendJson(res, 400, { error: '请输入你想开启故事的灵感、书名、角色或一句画面' });
+          return;
+        }
+        const started = await kernel.ctx.storyCrew.startEmpathyIntake(body.query.trim());
+        sendJson(res, 200, { session: started.session });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/intake/commit') {
+        const body = await readJsonBody<{
+          sessionId?: string;
+          queryFallback?: string;
+          choices?: EmpathyIntakeChoice[];
+          skipAll?: boolean;
+        }>(req);
+        const result = await kernel.ctx.storyCrew.commitEmpathyIntake({
+          sessionId: body.sessionId,
+          queryFallback: body.queryFallback,
+          choices: body.choices,
+          skipAll: body.skipAll,
+        });
+        sendJson(res, 201, {
+          project: result.project,
+          detail: result.detail,
+        });
+        return;
+      }
+
+      // ---- Book DNA Decoder (v1/v2 compatibility) ----
       if (method === 'POST' && pathname === '/api/dna/decode') {
         const body = await readJsonBody<{ query: string }>(req);
         if (!body.query?.trim()) {
@@ -189,7 +224,17 @@ export async function createNovelHarnessServer(options?: {
 
       // ---- Projects ----
       if (method === 'GET' && pathname === '/api/projects') {
-        sendJson(res, 200, { projects: kernel.canon.listProjects() });
+        const mode: PresentationMode = url.searchParams.get('mode') === 'root' ? 'root' : 'reader';
+        const rawList = kernel.canon.listProjects();
+        const projects =
+          mode === 'root'
+            ? rawList
+            : rawList.map((p) => ({
+                ...p,
+                dnaCard: undefined,
+                storyBible: undefined,
+              }));
+        sendJson(res, 200, { projects });
         return;
       }
 
@@ -222,13 +267,128 @@ export async function createNovelHarnessServer(options?: {
         const subPath = projMatch[2] || '';
 
         if (method === 'GET' && subPath === '') {
-          sendJson(res, 200, kernel.ctx.storyCrew.getProjectDetail(projectId));
+          const mode: PresentationMode =
+            url.searchParams.get('mode') === 'root' ? 'root' : 'reader';
+          sendJson(res, 200, kernel.ctx.storyCrew.getProjectDetailForPresentation(projectId, mode));
           return;
         }
 
         if (method === 'DELETE' && subPath === '') {
           kernel.canon.deleteProject(projectId);
           sendJson(res, 200, { deleted: true });
+          return;
+        }
+
+        // ---- v3.0 SSE Streaming Chapter Production (Hot Path Direct Stream + Async Cold Path) ----
+        if (method === 'POST' && subPath === '/chapters/stream') {
+          const body = await readJsonBody<{ branchId?: string; mode?: PresentationMode }>(req);
+          const mode: PresentationMode =
+            url.searchParams.get('mode') === 'root' || body.mode === 'root' ? 'root' : 'reader';
+
+          const abortController = new AbortController();
+          req.on?.('close', () => {
+            if (!res.writableEnded) {
+              abortController.abort();
+            }
+          });
+
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'Access-Control-Allow-Origin': '*',
+          });
+
+          const emitSse = (event: string, data: unknown) => {
+            if (res.writableEnded) return;
+            res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+          };
+
+          try {
+            const chapter = await kernel.ctx.storyCrew.produceNextChapterStream(projectId, {
+              branchId: body.branchId,
+              signal: abortController.signal,
+              awaitColdPath: false,
+              callbacks: {
+                onToken: (chunk) => emitSse('token', { chunk }),
+              },
+            });
+
+            const detail = kernel.ctx.storyCrew.getProjectDetailForPresentation(projectId, mode);
+            const sanitizedChapter =
+              detail.chapters.find((c) => c.id === chapter.id) ?? chapter;
+            emitSse('done', { chapter: sanitizedChapter, detail });
+          } catch (streamErr) {
+            if (!abortController.signal.aborted) {
+              const msg = streamErr instanceof Error ? streamErr.message : String(streamErr);
+              emitSse('error', { error: msg });
+            }
+          } finally {
+            if (!res.writableEnded) {
+              res.end();
+            }
+          }
+          return;
+        }
+
+        // ---- v3.0 Reader Light-Note Gravity Queue ----
+        if (method === 'POST' && subPath === '/notes') {
+          const body = await readJsonBody<{
+            branchId?: string;
+            note: string;
+            selectedExcerpt?: string;
+          }>(req);
+          if (!body.note?.trim()) {
+            sendJson(res, 400, { error: '请写下一句想递给幕后的轻纸条' });
+            return;
+          }
+          const mode: PresentationMode =
+            url.searchParams.get('mode') === 'root' ? 'root' : 'reader';
+          const result = await kernel.ctx.storyCrew.submitReaderNote({
+            projectId,
+            branchId: body.branchId,
+            note: body.note.trim(),
+            selectedExcerpt: body.selectedExcerpt,
+          });
+          sendJson(res, 200, {
+            ok: true,
+            detail: kernel.ctx.storyCrew.getProjectDetailForPresentation(projectId, mode),
+            ...(mode === 'root' ? { workspace: result.workspace } : {}),
+          });
+          return;
+        }
+
+        // ---- v3.0 Root-Only Workspace Manuscript Read / Write ----
+        if (method === 'GET' && subPath === '/workspace') {
+          const branchId = url.searchParams.get('branchId') || undefined;
+          const ws = await kernel.ctx.storyCrew.getBranchWorkspace(projectId, branchId);
+          sendJson(res, 200, ws);
+          return;
+        }
+
+        if (method === 'PUT' && subPath === '/workspace') {
+          const body = await readJsonBody<{
+            branchId?: string;
+            patch: Partial<StoryWorkspaceSnapshot>;
+          }>(req);
+          const updated = await kernel.ctx.storyCrew.updateBranchWorkspace({
+            projectId,
+            branchId: body.branchId,
+            patch: body.patch || {},
+          });
+          sendJson(res, 200, updated);
+          return;
+        }
+
+        // ---- v3.0 Root-Only On-Demand Actor Whisper (`ext-offstage-actor`) ----
+        const whisperMatch = subPath.match(/^\/chapters\/([^/]+)\/actor-whisper$/);
+        if (method === 'POST' && whisperMatch) {
+          const chapterId = decodeURIComponent(whisperMatch[1]);
+          const result = await kernel.ctx.storyCrew.generateOnDemandActorWhisper({
+            projectId,
+            chapterId,
+          });
+          sendJson(res, 200, result);
           return;
         }
 
@@ -287,6 +447,8 @@ export async function createNovelHarnessServer(options?: {
         }
 
         if (method === 'POST' && subPath === '/fork') {
+          const mode: PresentationMode =
+            url.searchParams.get('mode') === 'root' ? 'root' : 'reader';
           const body = await readJsonBody<{
             fromChapterId: string;
             branchName?: string;
@@ -300,19 +462,24 @@ export async function createNovelHarnessServer(options?: {
           const result = await kernel.ctx.storyCrew.forkParallelUniverse({
             projectId,
             fromChapterId: body.fromChapterId,
-            branchName: body.branchName || `平行线 · ${body.hypothesis.trim().slice(0, 12)}`,
+            branchName: body.branchName || `如果当初 · ${body.hypothesis.trim().slice(0, 10)}`,
             hypothesis: body.hypothesis.trim(),
-            autoProduceFirstChapter: body.autoProduceFirstChapter ?? true,
+            autoProduceFirstChapter: body.autoProduceFirstChapter ?? false,
           });
-          sendJson(res, 200, result);
+          sendJson(res, 200, {
+            branch: result.branch,
+            detail: kernel.ctx.storyCrew.getProjectDetailForPresentation(projectId, mode),
+          });
           return;
         }
 
         const switchBranchMatch = subPath.match(/^\/branches\/([^/]+)\/switch$/);
         if (method === 'POST' && switchBranchMatch) {
+          const mode: PresentationMode =
+            url.searchParams.get('mode') === 'root' ? 'root' : 'reader';
           const branchId = decodeURIComponent(switchBranchMatch[1]);
-          const detail = kernel.ctx.storyCrew.switchBranch(projectId, branchId);
-          sendJson(res, 200, detail);
+          kernel.ctx.storyCrew.switchBranch(projectId, branchId);
+          sendJson(res, 200, kernel.ctx.storyCrew.getProjectDetailForPresentation(projectId, mode));
           return;
         }
 
@@ -408,18 +575,32 @@ export async function createNovelHarnessServer(options?: {
 
     let statusCode = 200;
     let payloadText = '';
+    let ended = false;
     const fakeRes = {
+      get writableEnded() {
+        return ended;
+      },
       writeHead(code: number) {
         statusCode = code;
         return fakeRes;
       },
+      write(chunk?: string | Buffer) {
+        if (chunk) payloadText += chunk.toString();
+        return true;
+      },
       end(chunk?: string | Buffer) {
         if (chunk) payloadText += chunk.toString();
+        ended = true;
       },
     } as unknown as http.ServerResponse;
 
     await requestHandler(fakeReq, fakeRes);
-    const data = payloadText ? (JSON.parse(payloadText) as T) : ({} as T);
+    let data: T;
+    try {
+      data = payloadText ? (JSON.parse(payloadText) as T) : ({} as T);
+    } catch {
+      data = payloadText as unknown as T;
+    }
     return { status: statusCode, data };
   };
 
