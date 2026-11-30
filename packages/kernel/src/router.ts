@@ -336,7 +336,7 @@ export class ModelRouterService extends Service {
               dynamicUserPrompt: 'Reply with OK.',
               temperature: 0,
               enablePrefixCache: false,
-              maxTokens: 12,
+              maxTokens: 256,
             },
             this.cacheTracker,
           )

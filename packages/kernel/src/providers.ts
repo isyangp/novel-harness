@@ -100,6 +100,89 @@ export class PrefixCacheTracker {
   }
 }
 
+interface OpenAIUsagePayload {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  prompt_cache_hit_tokens?: number;
+  prompt_tokens_details?: {
+    cached_tokens?: number;
+  };
+}
+
+function prefersMaxCompletionTokens(baseUrl: string, model: string): boolean {
+  const lowerUrl = baseUrl.toLowerCase();
+  const lowerModel = model.toLowerCase();
+  return (
+    lowerUrl.includes('api.openai.com') ||
+    /^(o1|o3|o4|gpt-5|gpt-6)/.test(lowerModel) ||
+    /\/(o1|o3|o4|gpt-5|gpt-6)/.test(lowerModel)
+  );
+}
+
+function extractCachedPromptTokens(usage?: OpenAIUsagePayload): number | undefined {
+  if (!usage) return undefined;
+  if (typeof usage.prompt_cache_hit_tokens === 'number') {
+    return usage.prompt_cache_hit_tokens;
+  }
+  if (typeof usage.prompt_tokens_details?.cached_tokens === 'number') {
+    return usage.prompt_tokens_details.cached_tokens;
+  }
+  return undefined;
+}
+
+function buildChatBody(params: {
+  model: string;
+  req: ModelInvocationRequest;
+  defaultMaxTokens: number;
+  stream: boolean;
+  includeStreamUsage: boolean;
+  useMaxCompletionTokens: boolean;
+  omitTemperature: boolean;
+}): Record<string, unknown> {
+  const {
+    model,
+    req,
+    defaultMaxTokens,
+    stream,
+    includeStreamUsage,
+    useMaxCompletionTokens,
+    omitTemperature,
+  } = params;
+
+  const baseMax = req.maxTokens ?? defaultMaxTokens;
+  const body: Record<string, unknown> = {
+    model,
+    messages: [
+      { role: 'system', content: req.stablePrefixPrompt },
+      { role: 'user', content: req.dynamicUserPrompt },
+    ],
+  };
+
+  if (!omitTemperature) {
+    body.temperature = req.temperature;
+  }
+
+  if (useMaxCompletionTokens) {
+    // Reasoning-capable OpenAI models count reasoning + visible tokens together under max_completion_tokens
+    body.max_completion_tokens = baseMax <= 256 ? Math.max(baseMax, 256) : Math.max(baseMax, 6000);
+  } else {
+    body.max_tokens = baseMax;
+  }
+
+  if (stream) {
+    body.stream = true;
+    if (includeStreamUsage) {
+      body.stream_options = { include_usage: true };
+    }
+  }
+
+  if (req.jsonMode) {
+    body.response_format = { type: 'json_object' };
+  }
+
+  return body;
+}
+
 export async function invokeOpenAICompat(
   provider: ProviderEndpointConfig,
   model: string,
@@ -112,27 +195,27 @@ export async function invokeOpenAICompat(
     throw new Error(`Provider "${provider.name}" 缺少 Base URL 配置`);
   }
   if (!provider.apiKey && !baseUrl.includes('localhost') && !baseUrl.includes('127.0.0.1')) {
-    throw new Error(`Provider "${provider.name}" 尚未填写 API Key，请在右上角「横店控制台」配置或切回走位替身模式`);
+    throw new Error(`Provider "${provider.name}" 尚未填写 API Key，请在 Root 模式「引擎控制台」配置或切回演示模式`);
   }
 
   const cacheHit = cacheTracker.checkAndRecord(req.stablePrefixPrompt, req.enablePrefixCache);
   const url = `${baseUrl}/chat/completions`;
-  const body: Record<string, unknown> = {
-    model,
-    temperature: req.temperature,
-    max_tokens: req.maxTokens ?? 3200,
-    messages: [
-      { role: 'system', content: req.stablePrefixPrompt },
-      { role: 'user', content: req.dynamicUserPrompt },
-    ],
-  };
 
-  if (req.jsonMode) {
-    body.response_format = { type: 'json_object' };
-  }
+  let useMaxCompletionTokens = prefersMaxCompletionTokens(baseUrl, model);
+  let omitTemperature = false;
 
   let lastError: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const body = buildChatBody({
+      model,
+      req,
+      defaultMaxTokens: 3200,
+      stream: false,
+      includeStreamUsage: false,
+      useMaxCompletionTokens,
+      omitTemperature,
+    });
+
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 90_000);
@@ -152,16 +235,24 @@ export async function invokeOpenAICompat(
 
         if (!res.ok) {
           const errText = await res.text().catch(() => '');
-          throw new Error(`HTTP ${res.status}: ${errText.slice(0, 240)}`);
+          const lowerErr = errText.toLowerCase();
+          // Auto-adapt to OpenAI newer model parameter quirks (`max_completion_tokens` / `temperature`)
+          if ((res.status === 400 || res.status === 422) && !useMaxCompletionTokens && lowerErr.includes('max_completion_tokens')) {
+            useMaxCompletionTokens = true;
+            continue;
+          }
+          if ((res.status === 400 || res.status === 422) && !omitTemperature && lowerErr.includes('temperature')) {
+            omitTemperature = true;
+            continue;
+          }
+          const err = new Error(`HTTP ${res.status}: ${errText.slice(0, 280)}`);
+          (err as Error & { noRetry?: boolean }).noRetry = res.status >= 400 && res.status < 500 && res.status !== 429;
+          throw err;
         }
 
         const data = (await res.json()) as {
           choices?: Array<{ message?: { content?: string } }>;
-          usage?: {
-            prompt_tokens?: number;
-            completion_tokens?: number;
-            prompt_cache_hit_tokens?: number;
-          };
+          usage?: OpenAIUsagePayload;
         };
 
         const text = data.choices?.[0]?.message?.content?.trim() ?? '';
@@ -171,10 +262,7 @@ export async function invokeOpenAICompat(
         const inputTokens =
           data.usage?.prompt_tokens ?? estimateTokens(req.stablePrefixPrompt + req.dynamicUserPrompt);
         const outputTokens = data.usage?.completion_tokens ?? estimateTokens(text);
-        const actualCacheHitTokens =
-          typeof data.usage?.prompt_cache_hit_tokens === 'number'
-            ? data.usage.prompt_cache_hit_tokens
-            : undefined;
+        const actualCacheHitTokens = extractCachedPromptTokens(data.usage);
         const actualCacheHit =
           typeof actualCacheHitTokens === 'number' ? actualCacheHitTokens > 0 : cacheHit;
 
@@ -206,9 +294,11 @@ export async function invokeOpenAICompat(
       }
     } catch (err) {
       lastError = err;
-      if (req.signal?.aborted) throw err;
+      if (req.signal?.aborted || (err as Error & { noRetry?: boolean })?.noRetry) throw err;
       if (attempt === 0) {
         await new Promise((r) => setTimeout(r, 800));
+      } else {
+        throw err;
       }
     }
   }
@@ -217,9 +307,9 @@ export async function invokeOpenAICompat(
 }
 
 /**
- * True SSE streaming client for OpenAI-compatible APIs (DeepSeek first-class citizen).
- * Emits tokens incrementally via `callbacks.onToken` while capturing exact `prompt_cache_hit_tokens`
- * and token usage from the final SSE usage chunk. Supports AbortSignal cancellation cleanly.
+ * True SSE streaming client for OpenAI-compatible APIs (DeepSeek & OpenAI GPT-5/6 first-class citizen).
+ * Emits tokens incrementally via `callbacks.onToken` while capturing exact cached prompt tokens
+ * (`prompt_cache_hit_tokens` / `prompt_tokens_details.cached_tokens`) and usage from the final SSE chunk.
  */
 export async function invokeOpenAICompatStream(
   provider: ProviderEndpointConfig,
@@ -240,23 +330,20 @@ export async function invokeOpenAICompatStream(
   const cacheHit = cacheTracker.checkAndRecord(req.stablePrefixPrompt, req.enablePrefixCache);
   const url = `${baseUrl}/chat/completions`;
 
-  const attemptStream = async (includeUsage: boolean): Promise<ModelInvocationResult> => {
-    const body: Record<string, unknown> = {
+  let useMaxCompletionTokens = prefersMaxCompletionTokens(baseUrl, model);
+  let omitTemperature = false;
+  let includeStreamUsage = true;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const body = buildChatBody({
       model,
-      temperature: req.temperature,
-      max_tokens: req.maxTokens ?? 4200,
+      req,
+      defaultMaxTokens: 4200,
       stream: true,
-      messages: [
-        { role: 'system', content: req.stablePrefixPrompt },
-        { role: 'user', content: req.dynamicUserPrompt },
-      ],
-    };
-    if (includeUsage) {
-      body.stream_options = { include_usage: true };
-    }
-    if (req.jsonMode) {
-      body.response_format = { type: 'json_object' };
-    }
+      includeStreamUsage,
+      useMaxCompletionTokens,
+      omitTemperature,
+    });
 
     const controller = new AbortController();
     let idleTimer = setTimeout(() => controller.abort(), 120_000);
@@ -281,9 +368,20 @@ export async function invokeOpenAICompatStream(
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
-        const err = new Error(`HTTP ${res.status}: ${errText.slice(0, 260)}`);
-        (err as Error & { status?: number }).status = res.status;
-        throw err;
+        const lowerErr = errText.toLowerCase();
+        if ((res.status === 400 || res.status === 422) && !useMaxCompletionTokens && lowerErr.includes('max_completion_tokens')) {
+          useMaxCompletionTokens = true;
+          continue;
+        }
+        if ((res.status === 400 || res.status === 422) && !omitTemperature && lowerErr.includes('temperature')) {
+          omitTemperature = true;
+          continue;
+        }
+        if ((res.status === 400 || res.status === 422) && includeStreamUsage && lowerErr.includes('stream_options')) {
+          includeStreamUsage = false;
+          continue;
+        }
+        throw new Error(`HTTP ${res.status}: ${errText.slice(0, 280)}`);
       }
 
       if (!res.body) {
@@ -294,11 +392,7 @@ export async function invokeOpenAICompatStream(
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let fullText = '';
-      let usage: {
-        prompt_tokens?: number;
-        completion_tokens?: number;
-        prompt_cache_hit_tokens?: number;
-      } | undefined;
+      let usage: OpenAIUsagePayload | undefined;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -318,11 +412,7 @@ export async function invokeOpenAICompatStream(
           try {
             const parsed = JSON.parse(payload) as {
               choices?: Array<{ delta?: { content?: string | null } }>;
-              usage?: {
-                prompt_tokens?: number;
-                completion_tokens?: number;
-                prompt_cache_hit_tokens?: number;
-              };
+              usage?: OpenAIUsagePayload;
             };
             const delta = parsed.choices?.[0]?.delta?.content;
             if (typeof delta === 'string' && delta.length > 0) {
@@ -346,10 +436,7 @@ export async function invokeOpenAICompatStream(
       const inputTokens =
         usage?.prompt_tokens ?? estimateTokens(req.stablePrefixPrompt + req.dynamicUserPrompt);
       const outputTokens = usage?.completion_tokens ?? estimateTokens(trimmed);
-      const actualCacheHitTokens =
-        typeof usage?.prompt_cache_hit_tokens === 'number'
-          ? usage.prompt_cache_hit_tokens
-          : undefined;
+      const actualCacheHitTokens = extractCachedPromptTokens(usage);
       const actualCacheHit =
         typeof actualCacheHitTokens === 'number' ? actualCacheHitTokens > 0 : cacheHit;
 
@@ -379,20 +466,9 @@ export async function invokeOpenAICompatStream(
       clearTimeout(idleTimer);
       req.signal?.removeEventListener('abort', onExternalAbort);
     }
-  };
-
-  try {
-    return await attemptStream(true);
-  } catch (err) {
-    if (req.signal?.aborted) throw err;
-    const status = (err as Error & { status?: number })?.status;
-    const msg = err instanceof Error ? err.message : String(err);
-    // Fallback cleanly if an OpenAI-compatible gateway rejects `stream_options`
-    if ((status === 400 || status === 422) && msg.toLowerCase().includes('stream_options')) {
-      return attemptStream(false);
-    }
-    throw err;
   }
+
+  throw new Error(`模型 "${model}" 流式兼容重试耗尽（plugin=${req.pluginId}）`);
 }
 
 /**
