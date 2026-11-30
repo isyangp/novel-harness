@@ -1,47 +1,85 @@
-# StoryCrew（私享剧场）× Novel Harness
+# StoryCrew · 私享剧场
 
-私享剧场是一款在本机运行的原创连载小说工具。v3 从灵感和采风开书，支持流式阅读、后台预拍、读者纸条和章节分支。前端使用 React 和 Vite，服务端通过 Node HTTP 提供 API 和 SSE，创作流程由 Cordis 插件内核编排，书库保存在 SQLite 中。
+在本机开一本原创连载。从一段灵感出发，回答几道关于人物、节奏或氛围的采风题，再翻开第一章。阅读时可以递纸条影响后续走向，也可以从已有章节分出一条新线。
 
-## 日常使用
+## 功能演示
 
-在主项目 `Novel Harness` 中双击 [启动私享剧场.command](启动私享剧场.command)，打开 [正式书房 · 3480](http://127.0.0.1:3480/)。启动器优先使用项目里的便携 Node.js，检查构建是否过期，并在需要时重新构建。正式书库位于 `data/novel-harness.db`。
+在独立空书库中使用离线替身引擎实录。从「雨夜旧药铺」开书，选择采风答案，阅读两章，再回到书架。替身引擎可用于试操作流程，接入真实模型后可创作自己的连载。
 
-首次使用可以直接用离线替身引擎试开一本书，无需 API Key。在左上角打开书房侧边栏，进入「模型接入」可配置 DeepSeek、OpenAI、Gemini 或兼容端点。标题旁的圆形问号可查看填写示例。打开侧边栏中的「高级模式」后，可进入「引擎高级设置」。
+![私享剧场 V3 功能演示，从书房、采风和扉页进入阅读器，最后回到书架](docs/demo/v3-walkthrough.gif)
 
-## 对比与验收
+<details>
+<summary>查看采风与阅读器静态截图</summary>
 
-这两个实例曾用于 V3 并排验收，验收后服务和目录已清理。需要再次对照时，可按下文从 Git 重建。
+![创作采风，选中「山雨前的灯火」](docs/demo/intake.jpg)
 
-| 实例 | 本机目录 | 代码版本 |
-| --- | --- | --- |
-| [旧版对照 · 3502](http://127.0.0.1:3502/) | `../Novel Harness V3 7745612` | 本轮改动前的 `7745612` |
-| [当前测试 · 3503](http://127.0.0.1:3503/) | `../Novel Harness V3 Current Test` | 当前 V3 基线 `8ec18f5`，加上已验收的 UI 修复 `fabee19` |
+![阅读器展示第二章「夜雨微灯」](docs/demo/reader.jpg)
 
-并排运行时，两个实例各自使用目录下的 `data/novel-harness.db`。`3502` 用于旧版对照，`3503` 用于当前版本验收。验收结束后，可先保存想保留的测试数据，停止对应实例，再清理它的目录。
+</details>
 
-## 版本与书库恢复
+## 快速开始
 
-- 每笔 Git 提交都记录一次文件快照。主项目的 `.git` 保存这些版本，因此从 `7745612` 或 `fabee19` 可重新导出对应源码并构建。两个对比目录是从代码派生的运行副本。需要防止磁盘或主项目目录丢失时，可把含 `.git` 的仓库备份到另一处。
-- 正式书库和测试书库都由 SQLite 单独保存。[.gitignore](.gitignore) 将书库、运行时和构建产物排除在版本管理之外。如果只想保留正文，可在书架或阅读器导出 TXT。要保留章节分支及模型设置，可用 SQLite 的 `.backup` 将书库保存到对应实例目录之外。
-- 需要重建对比实例时，在主项目用 `git archive` 将选定提交导出到新目录。准备 Node.js 24 和 npm 后，在新目录运行 `npm ci`、`npm run build`，再用独立端口和书库启动。下面是旧版的示例，适用于 `3502` 空闲时。
+准备 Node.js 24 和 npm，在终端运行下面的命令，然后打开 [私享书房 · 3480](http://127.0.0.1:3480/)。
 
 ```bash
-mkdir '../Novel Harness V3 Old Rebuild' &&
-  git archive 7745612 | tar -xf - -C '../Novel Harness V3 Old Rebuild' &&
-  cd '../Novel Harness V3 Old Rebuild' &&
+git clone https://github.com/isyangp/novel-harness.git
+cd novel-harness
+npm ci
+npm run build
+npm start
+```
+
+macOS 用户也可以在安装依赖后双击 [启动私享剧场.command](启动私享剧场.command)。启动器会检查构建是否过期，并按需重建。默认书库是项目目录下的 `data/novel-harness.db`。
+
+### 用空书库复现演示
+
+构建完成后，在项目根目录用另一个端口启动。打开 [演示书房 · 3510](http://127.0.0.1:3510/)，输入「雨夜旧药铺」，选择一张采风卡片，点击「够了，带着已选直接开书」，然后依次翻开第一章和下一章。回到书架可查看两章的记录并导出 TXT。
+
+```bash
+PORT=3510 NOVEL_HARNESS_DB=:memory: NOVEL_HARNESS_REFERENCE_ONLINE=0 npm start
+```
+
+这条命令使用内存书库，进程退出后演示数据会清空。默认替身引擎无需 API Key。要接入真实模型，可从书房左上角进入「模型接入」，点击标题旁的圆形问号查看 DeepSeek、OpenAI、Gemini 和兼容端点的填写示例。
+
+## V3 功能
+
+- **动态采风和参考语料。** 按回答继续追问，也可以带着已填答案直接开书。支持附参考片段并查看来源。
+- **章节流式生成和后台预拍。** 阅读器逐段显示生成进度，后台可以提前准备同一分支的下一章。
+- **读者反馈和分支。** 纸条会进入后续创作的上下文。「如果当初」从选定章节开启另一条故事线。
+- **本地书架和导出。** SQLite 保存章节、分支和阅读项目，书架支持 TXT 导出。开启高级模式后可以查看创作手记、引擎路由和插件遥测。
+
+## 开发与状态
+
+项目采用 TypeScript npm workspaces。`apps/web` 是 React/Vite 前端，`apps/server` 提供 HTTP 和 SSE。`packages/crew` 编排采风和续写，`packages/kernel` 处理模型路由和预拍，`packages/canon` 管理 SQLite 状态，`packages/contracts` 提供共享类型。
+
+```bash
+npm run build
+NOVEL_HARNESS_REFERENCE_ONLINE=0 npm test
+```
+
+全量回归通过 **68/69**。已知失败在续写上下文预算较紧时复现，表现为缺少更早的一章原文。[续写回归用例](tests/l1-v3-continuation-formal.test.ts#L1632)
+
+开始迭代前请阅读 [版本迭代注意事项](AGENTS.md)。设计和未完成项见 [V3 蓝图](docs/NOVEL_HARNESS_V3_BLUEPRINT.md)、[交接文档](docs/HANDOFF_V3_CURRENT.md)和[架构设计](docs/RFC_ARCHITECTURE.md)。
+
+<details>
+<summary>历史版本与本地书库恢复</summary>
+
+| Git 提交 | 内容 |
+| --- | --- |
+| `7745612` | 本轮 V3 改动前的对照版 |
+| `8ec18f5` | 当前 V3 的 UI 修复前基线 |
+| `fabee19` | 已验收的三处 UI 修复 |
+
+旧版可以从 Git 导出到独立目录，构建后用 `3502` 端口和独立书库对照，当前测试版可用 `3503`。以下命令从仓库根目录执行，并要求 `3502` 空闲。
+
+```bash
+mkdir '../novel-harness-7745612' &&
+  git archive 7745612 | tar -xf - -C '../novel-harness-7745612' &&
+  cd '../novel-harness-7745612' &&
   npm ci && npm run build &&
   PORT=3502 NOVEL_HARNESS_DB="$PWD/data/novel-harness.db" npm start
 ```
 
-## 开发与交接
+[.gitignore](.gitignore) 将本地书库、运行时和构建产物排除在 Git 之外。要保留正文可导出 TXT，要保留分支和模型配置可用 SQLite `.backup` 另存书库。
 
-开始迭代前请阅读 [版本迭代注意事项](AGENTS.md)，里面记录了基线、隔离试用、书库备份和回退流程。
-
-了解当前实现和未完成项可读 [V3 交接](docs/HANDOFF_V3_CURRENT.md)，设计背景见 [V3 蓝图](docs/NOVEL_HARNESS_V3_BLUEPRINT.md)、[产品需求](docs/PRD.md)和[架构设计](docs/RFC_ARCHITECTURE.md)。
-
-```bash
-export PATH="$PWD/.runtime/node/bin:$PATH"
-npm run build
-NOVEL_HARNESS_REFERENCE_ONLINE=0 npm test
-npm run eval
-```
+</details>
