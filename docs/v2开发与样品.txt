@@ -1,0 +1,308 @@
+Analyzed 关于架构升级的讨论.txt:L1-264
+Ran inspect Novel Harness directory and git status
+Analyzed CURRENT_ARCHITECTURE_HANDOVER.md:L1-158
+Analyzed UPGRADE_PLAN_V2_NOVEL_HARNESS.md:L1-181
+Analyzed HANDOFF_FOR_DEV_AGENT_V2.md:L1-214
+Ran list project files and docs
+Analyzed 优秀的作品.md:L1-132
+Analyzed package.json:L1-26
+Analyzed index.ts:L1-450
+Analyzed providers.ts:L1-265
+Analyzed router.ts:L1-260
+Analyzed config.ts:L1-91
+Analyzed linter.ts:L1-253
+Analyzed isolation.ts:L1-101
+Analyzed orchestrator.ts:L1-737
+Analyzed dnaDecoder.ts:L1-447
+Analyzed director.ts:L1-360
+Analyzed screenwriter.ts:L1-116
+Analyzed actorSandbox.ts:L1-240
+Analyzed proseAndCritic.ts:L1-486
+Analyzed l1-unit.test.ts:L1-161
+Analyzed l2-continuity-fork.test.ts:L1-185
+Analyzed index.ts:L1-24
+Analyzed catalog.ts:L1-120
+Analyzed index.ts:L1-17
+Analyzed index.ts:L1-3
+Analyzed index.ts:L1-160
+Analyzed store.ts:L1-160
+Ran verify portable Node and existing tests
+Analyzed .gitignore:L1-10
+Analyzed narrative-eval.ts:L1-84
+Ran check data folder and git availability
+Analyzed StudioConsoleModal.tsx:L1-120
+Analyzed LobbyView.tsx:L1-120
+Ran check CrewRole references across codebase
+Ran initialize Git repository on main branch
+Edited .gitignore
+Ran commit v1.0.0 baseline, tag, and create v2 branch
+
+已完成 **v1.0.0 基线快照与版本隔离**（在 `main` 上打好 `v1.0.0` Tag，并切出独立的 `upgrade/v2.0-writer-mind-harness` 分支，确保随时可回滚且不污染 v1 数据）。接下来开始 **升级共享类型契约与三维活态记忆账本**（`packages/contracts` 与 `packages/canon`）。
+
+Edited index.ts
+Edited index.ts
+Edited index.ts
+Edited index.ts
+Edited index.ts
+Edited index.ts
+Edited index.ts
+Edited linter.ts
+Edited linter.ts
+Edited index.ts
+
+已完成 **共享类型契约与三维活态记忆账本升级**（在 `packages/contracts` 中实现前台 `ReaderPrelude` 与后台 `InternalStoryBible` 电路板隔离、新增全息活人角色档案 `CharacterSoulProfile`、`WriterStickyNote` 与三维账本类型；在 `packages/canon` 中完成不可变确定性归约与 3~5 章波浪节拍推进，全部保持 v1 向后兼容）。接下来升级 **`packages/kernel` 路由内核**，补齐 `priming_assistant` 岗位、严禁非 `standin` 模式静默降级，并加入支持「子 Agent 充当 API」的可插拔 `agent_bridge` 通道。
+
+Edited config.ts
+Edited config.ts
+Edited providers.ts
+Edited providers.ts
+Edited config.ts
+Edited providers.ts
+Edited router.ts
+Edited router.ts
+Edited router.ts
+Edited router.ts
+Edited index.ts
+Analyzed router.ts:L215-289
+Edited router.ts
+
+已完成 **`packages/kernel` 路由内核升级**（补齐 `priming_assistant` 岗位默认配置、禁止非 `standin` 模式静默降级、支持真实缓存 Token 统计，并接入零 API 费全链路验测专用的 `agent_bridge` 通道）。接下来进入核心改造阶段：**构建动态「备戏策划 / 导演助理」插件（无笨重本地静态库）并重构 `packages/crew` v2.0 作家大脑主链**。
+
+Created llmJson.ts
+Created primingAssistant.ts
+Edited dnaDecoder.ts
+Edited dnaDecoder.ts
+Edited screenwriter.ts
+Edited director.ts
+Edited actorSandbox.ts
+Edited proseAndCritic.ts
+Edited orchestrator.ts
+Edited orchestrator.ts
+Edited orchestrator.ts
+Edited orchestrator.ts
+Edited orchestrator.ts
+Edited orchestrator.ts
+Edited orchestrator.ts
+Edited orchestrator.ts
+Edited index.ts
+Ran build all 6 workspaces and run tests + L3 eval · Exited with code 1
+Edited dnaDecoder.ts
+Edited proseAndCritic.ts
+Ran rebuild and verify L1, L2 tests and L3 eval
+
+已完成 **动态「备戏策划 / 导演助理」插件与 `packages/crew` v2.0 作家大脑主链重构**（无笨重本地静态库，全 6 个工作区包零报错编译通过，既有 L1/L2 全部 7 项测试与 L3 13 章压测 100% 绿灯，同时已拆除真 API 静默降级、JSON 写正文、假词面替换 3 颗旧暗雷）。接下来 **补齐 v2.0 专项单测并构建支持「子 Agent 充当 API / 真实 DeepSeek API」双模无缝切换的 Phase 0.5 A/B 盲测脚本**。
+
+Created l1-v2-upgrade.test.ts
+Created blind-taste-benchmark.ts
+Edited package.json
+Ran run full build, L1/L2/v2 tests, and L3 eval · Exited with code 1
+Edited l1-v2-upgrade.test.ts
+Ran verify all 10 unit/integration tests and L3 eval pass · Exited with code 1
+Edited l1-v2-upgrade.test.ts
+Ran run full test suite and L3 eval
+
+已完成 **v2.0 专项单测与双模盲测基准建设**（全部 6 个工作区包零报错编译通过，10/10 单测与集成回归 + L3 13 章压测 100% 全绿，覆盖防静默降级修复重试、三维账本不可变归约、非 JSON 主笔/去油编辑、全章场务记账与跨章字节恒定前缀缓存）。接下来进入 **Phase 0.5 A/B 盲测实战**：先提交当前 v2 代码检查点，然后通过 `agent_bridge` 派发隔离的子 Agent 充当无状态 LLM API，零 API 成本端到端跑出《逆天邪神 / 火星引力 / 星瞳茉莉》风味的 **3 章盲测对照样章（裸写基线 vs Novel Harness v2.0）**。
+
+Ran commit v2.0 implementation checkpoint on isolated branch
+Defined llm-api-endpoint subagent
+Ran advance Track A (bare baseline) bridge step
+Ran advance Track B (Novel Harness v2.0) bridge step
+Edited blind-taste-benchmark.ts
+Ran advance Track A bridge step
+Ran advance Track B bridge step
+Used tool: invoke_subagent
+Used tool: invoke_subagent
+
+已派发首批两个无状态子 Agent 充当模型 API 并行执行（A 路裸写第 1 章 / B 路 Novel Harness v2.0 书魂建组），等待其完成响应后自动推进下一跳。
+
+Ran advance Track B after DNA decoder step
+Used tool: invoke_subagent
+
+`B_001` 书魂建组已通过严格 JSON 校验，已派发子 Agent 执行 B 路动态「备戏策划 / 导演助理」（`B_002_crew.priming-assistant`），与 A 路第 1 章并行推进中。
+
+Ran advance Track A to Chapter 2
+Used tool: invoke_subagent
+
+A 路第 1 章已写完（约 2695 字），已派发 A 路第 2 章子 Agent 与 B 路动态备戏助理并行推进。
+
+Ran advance Track B to Ch1 Story Architect
+Used tool: invoke_subagent
+
+`B_002` 动态备戏助理已一次通过严格校验（自动编译跨章恒定 `storySoulPrefix` 并初始化三维活态账本），已派发 B 路第 1 章总编轻定调（`B_003`），与 A 路第 2 章并行推进中。
+
+Error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h52m27s. (Error ID: a573bbfb-47a8-480e-bc20-412ece69aa18-176)
+
+Error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h52m23s. (Error ID: a573bbfb-47a8-480e-bc20-412ece69aa18-178)
+
+Ran inspect bridge requests and responses status
+Ran advance Track A after A_002
+Ran advance Track B after B_003
+Used tool: invoke_subagent
+
+`B_003` 总编轻定调已通过校验（第 1 章蓄水章按需跳过沉重排练室以保整章文气），已派发 B 路第 1 章主笔子 Agent（`B_004_crew.prose-renderer`，`jsonMode: false` 整章直出）。
+
+
+Ran advance Track B to Ch1 Ruthless Editor
+Used tool: invoke_subagent
+
+B 路第 1 章主笔初稿已完成（约 2817 字，非 JSON 纯中文直出），已派发独立去油编辑子 Agent（`B_005_crew.ruthless-editor`）执行五刀精修。
+
+
+Ran advance Track B to Ch1 Canon Steward
+Used tool: invoke_subagent
+Used tool: invoke_subagent
+
+B 路第 1 章去油精修已完成（2817 字 → 2748 字），已并行派发 B 路第 1 章全章场务三维记账（`B_006`）与 A 路收官第 3 章（`A_003`）。
+
+
+Ran advance Track B after Ch1 Canon Steward
+Used tool: invoke_subagent
+
+B 路第 1 章三维账本提取与连续性校验零冲突通过，已派发第 1 章章末物理隔离花絮（`B_007`）与 A 路第 3 章并行执行。
+
+
+Ran advance Track B after Ch1 bond diary
+Used tool: invoke_subagent
+
+已派发 B 路第 1 章第二位非视角角色隐藏心声（`B_008`），完成后将正式进入 B 路第 2 章（加压章）；A 路第 3 章仍在并行生成中。
+
+
+Ran advance Track B into Chapter 2 Story Architect
+Used tool: invoke_subagent
+
+B 路第 1 章已全流程原子入库，已派发第 2 章（加压章）总编轻定调（`B_009`），A 路第 3 章仍在并行生成中。
+
+
+Ran complete Track A (all 3 bare baseline chapters)
+
+A 路（裸写基线）全部 3 章已生成完毕并落盘；等待 B 路第 2 章总编轻定调（`B_009`）完成后继续推进 B 路。
+
+
+Ran advance Track B after Ch2 Story Architect
+Used tool: invoke_subagent
+
+B 路第 2 章（加压章）总编轻定调已通过校验，已派发第 2 章主笔子 Agent（`B_010_crew.prose-renderer`，命中跨章字节恒定前缀缓存并无缝承接第 1 章尾段原文）。
+
+
+Ran advance Track B to Ch2 Ruthless Editor
+Used tool: invoke_subagent
+
+B 路第 2 章主笔初稿已完成（约 2888 字），已派发独立去油编辑子 Agent（`B_011`）精修。
+
+
+Ran advance Track B to Ch2 Canon Steward
+Used tool: invoke_subagent
+
+B 路第 2 章去油精修已完成（2888 字 → 2685 字），已派发第 2 章全章场务三维记账（`B_012`）。
+
+
+Ran advance Track B after Ch2 Canon Steward
+Used tool: invoke_subagent
+
+B 路第 2 章三维账本提取零冲突通过，已派发第 2 章角色隔离隐藏心声（`B_013`）。
+
+
+Ran advance Track B after Ch2 bond diary
+Used tool: invoke_subagent
+
+已派发 B 路第 2 章第二位角色隐藏心声（`B_014`），完成后即将进入收官高潮第 3 章（清偿章）。
+
+
+Ran advance Track B into Chapter 3 (Payoff) Story Architect
+Used tool: invoke_subagent
+
+B 路第 2 章已原子入库，正式进入第 3 章（清偿爆发章），已派发总编轻定调（`B_015`）。
+
+
+Ran advance Track B after Ch3 Story Architect
+Used tool: invoke_subagent
+
+B 路第 3 章（清偿章）总编轻定调已通过，已派发第 3 章主笔子 Agent（`B_016_crew.prose-renderer`）直出清偿高潮与前文情感锚点回收。
+
+
+Ran advance Track B to Ch3 Ruthless Editor
+Used tool: invoke_subagent
+
+B 路第 3 章（清偿章）主笔初稿已完成（约 2860 字），已派发独立去油编辑子 Agent（`B_017`）执行收刀精修。
+
+
+Ran advance Track B to Ch3 Canon Steward
+Used tool: invoke_subagent
+
+B 路第 3 章去油精修已完成（2797 字），已派发第 3 章全章场务三维记账（`B_018`）。
+
+
+Ran advance Track B after Ch3 Canon Steward
+Used tool: invoke_subagent
+
+B 路第 3 章三维账本提取零冲突通过，已派发第 3 章角色隐藏心声（`B_019`）。
+
+
+Ran advance Track B to final backstage diary
+
+A/B 两路全部 3 章已通过子 Agent 充当无状态 API 100% 跑通真实代码链路。接下来生成纯净双盲样章包并进行质量与遥测终审。
+
+Ran finalize blind reading samples and telemetry report
+Analyzed sample_reveal_and_telemetry.md:L1-92
+Analyzed sample_blind_甲.md:L1-90
+Analyzed sample_blind_乙.md:L1-90
+Ran check git status and branch history
+Analyzed sample_blind_甲.md:L215-290
+Edited .gitignore
+Ran final build, test, eval, and clean git commit
+
+正在执行最终全量构建、测试回归与代码提交确认，完成后立即呈交双盲样章包与升级验收报告。
+
+
+**Novel Harness v2.0（Stage 1 · Phase 0.5 灵魂验证闸门）** 已完成版本隔离升级，并已通过**无状态子 Agent 充当模型 API（零云端 API 费用）**完整跑通真实代码链路，产出可供你亲自盲读品鉴的 **前 3 章 A/B 对照样章包**。
+
+---
+
+### 一、请先盲读验货（已隐去身份，切勿先看揭晓文件）
+
+本次以你最看重的 **`逆天邪神 火星引力 星瞳茉莉`** 风味（原创神韵重组模式，同时考验情感蓄水、活人品格、战力硬代价与世界压迫感），在同源模型下端到端各连写前 3 章：
+
+1. **盲测卷甲（纯净阅读版）**：[sample_blind_甲.md](file:///Users/yp/Desktop/tools/Novel%20Harness/data/v2-samples/sample_blind_%E7%94%B2.md)
+2. **盲测卷乙（纯净阅读版）**：[sample_blind_乙.md](file:///Users/yp/Desktop/tools/Novel%20Harness/data/v2-samples/sample_blind_%E4%B9%99.md)
+3. **读完后再打开 · 揭晓与全链路遥测**：[sample_reveal_and_telemetry.md](file:///Users/yp/Desktop/tools/Novel%20Harness/data/v2-samples/sample_reveal_and_telemetry.md)（内含卷甲/卷乙身份揭晓、前台 `ReaderPrelude` vs 后台 `InternalStoryBible` 电路板隔离预览、3 章三维账本演化、角色隐藏心声花絮与后续切真 API 命令）
+
+---
+
+### 二、本次作为开发经理落地的核心升级（含你的 2 点纠偏）
+
+#### 1. 专业版本隔离 + 不反复造轮子
+* **Git 基线与分支隔离**：已在项目内初始化 Git，将原始 v1.0.0 完整锁定于 `main` 分支并打好只读标签 **`v1.0.0`**（`f56688a`），全部 v2.0 升级隔离在 **`upgrade/v2.0-writer-mind-harness`** 分支（最新提交 `ee9dfa5`）；实验数据与样章完全隔离在 `data/v2-samples/`，未动 v1.0 的 `data/novel-harness.db` 与 `apps/web/` 界面。随时可 `git checkout v1.0.0` 一键回滚。
+* **90% 复用底座，增量扩展**：完整保留 `@deepseek-ai/cordis` 微内核、SQLite 事件溯源与平行宇宙 DAG 分叉、`LookAheadQueue` 预拍与代码级物理信息隔离 `buildCharacterPrivateView`，并在契约与配置中引入 `pipelineVersion: 'v1' | 'v2'` 与 `schemaVersion: 2`，保持 100% 向后兼容。
+
+#### 2. 落实你的第 1 点纠偏：放弃笨重本地语料库，落地动态【备戏策划 / 导演助理】
+* 新增 Cordis 独立插件 [primingAssistant.ts](file:///Users/yp/Desktop/tools/Novel%20Harness/packages/crew/src/plugins/primingAssistant.ts)（角色 `priming_assistant`），**不维护任何笨重的本地静态书库或硬编码搬运 `优秀的作品.md`**。
+* 建组开机时由导演助理实时动态为剧组备好：
+  * **前台成品层 `ReaderPrelude`**（极简书魂引语 + 一句克制共鸣，彻底清除“我太懂你了 / 核心情绪毒药”懂哥点评）；
+  * **后台机箱层 `InternalStoryBible`**（灵魂母题、故事构想、战力/代价硬规则、3 段现场编制的 150~280 字「候场默戏切片」）；
+  * **全息活人档案 `CharacterSoulProfile`**（品格底线、性格反差漏气口、核心执念、战力与代价、说话禁忌、3~5 句原声台词标本）；
+  * 编译生成**跨章字节恒定的 `storySoulPrefix`**，放在主笔 `stablePrefixPrompt` 最前端，兼顾“先读入戏”与后续接 DeepSeek 时的云端 Prefix-Cache 命中（第 2~3 章已验证 100% 字节恒定命中）。
+
+#### 3. 拆除 3 颗旧暗雷 + 重构 v2.0 作家大脑主链
+* **拆除静默回退假模板**：新增 [llmJson.ts](file:///Users/yp/Desktop/tools/Novel%20Harness/packages/crew/src/utils/llmJson.ts) 的 `invokeStructuredJson`，非 `standin` 模式下校验失败自动触发最多 2 次结构化修复重试，仍失败则直接抛出 `StructuredOutputError`，彻底杜绝拿假模板冒充真模型；同步加固 [router.ts](file:///Users/yp/Desktop/tools/Novel%20Harness/packages/kernel/src/router.ts) 禁止未知路由回落替身。
+* **拆除 JSON 写正文与低级假替换**：彻底移除 [proseAndCritic.ts](file:///Users/yp/Desktop/tools/Novel%20Harness/packages/crew/src/plugins/proseAndCritic.ts) 中的 `sanitizeBlacklistClichés` 假词替换表；主笔（`ProseRendererService`）与独立毒舌去油编辑（`CriticLinterService.editChapterProse`）均以 **`jsonMode: false`** 输出纯净自然中文小说，并把上一章最后 1000 字原文喂给主笔保证连载呼吸感。
+* **三维活态账本与双轨波浪**：在 [index.ts](file:///Users/yp/Desktop/tools/Novel%20Harness/packages/contracts/src/index.ts) 与 [linter.ts](file:///Users/yp/Desktop/tools/Novel%20Harness/packages/canon/src/linter.ts) 落地 `livingAnchors`（情感锚点）、`unpaidDebts`（爽点/情感/悬念三笔债）、`powerScaleRules`（战力硬规则）与 `miniArc`（`build_up` 蓄水 → `escalate` 加压 → `payoff` 清偿）；在 [director.ts](file:///Users/yp/Desktop/tools/Novel%20Harness/packages/crew/src/plugins/director.ts) 输出半页纸 `WriterStickyNote` 与按需隔离排练开关；[actorSandbox.ts](file:///Users/yp/Desktop/tools/Novel%20Harness/packages/crew/src/plugins/actorSandbox.ts) 改为按需排练 + 章末基于物理信息隔离生成非视角角色隐藏心声；场务 `CanonStewardService` 修复了旧版 `slice(0, 1800)` 截断缺陷，读取**整章精修成稿**记账。
+
+#### 4. 落实你的第 2 点要求：子 Agent 充当无状态 API 桥接验测
+* 在 [providers.ts](file:///Users/yp/Desktop/tools/Novel%20Harness/packages/kernel/src/providers.ts) 与 [router.ts](file:///Users/yp/Desktop/tools/Novel%20Harness/packages/kernel/src/router.ts) 新增可插拔 `agent_bridge` 通道（`usedStandIn: false`，与真实云端 API 走完全一致的非降级校验、JSON 修复、非 JSON 文学解析与 Prefix-Cache 追踪）。
+* 新增双模盲测脚本 [blind-taste-benchmark.ts](file:///Users/yp/Desktop/tools/Novel%20Harness/tests/eval/blind-taste-benchmark.ts)（`npm run sample:v2`）：本次全程由隔离的无状态子 Agent 充当 API 跑完 A/B 两路全部 22 次真实调用（实际花费 **¥0.00**）；等你读完样章满意后，无需改任何代码，直接加 `--provider=deepseek` 并设置 `DEEPSEEK_API_KEY` 即可一键上真 API 复测。
+
+---
+
+### 三、自动化工程验证结果
+
+* **`npm run build`**：6 个工作区包（`contracts` / `canon` / `kernel` / `crew` / `server` / `web`）全部零报错构建通过。
+* **`npm test`**：3 个测试文件 **10/10 全部通过**（既有 L1/L2 全部 7 项回归 + 新增 [l1-v2-upgrade.test.ts](file:///Users/yp/Desktop/tools/Novel%20Harness/tests/l1-v2-upgrade.test.ts) 3 项深度专项单测）。
+* **`npm run eval`**：L3 13 章压力评测全达标（AI 禁词 0 命中、状态机硬冲突 0 次、物理隔离 39/39 轮 100%、Prefix-Cache 84%）。
+
+---
+
+### 下一步等你拍板
+
+请你先盲读 **[sample_blind_甲.md](file:///Users/yp/Desktop/tools/Novel%20Harness/data/v2-samples/sample_blind_%E7%94%B2.md)** 与 **[sample_blind_乙.md](file:///Users/yp/Desktop/tools/Novel%20Harness/data/v2-samples/sample_blind_%E4%B9%99.md)**，再对照 **[sample_reveal_and_telemetry.md](file:///Users/yp/Desktop/tools/Novel%20Harness/data/v2-samples/sample_reveal_and_telemetry.md)** 告诉我你的真实体感：
+1. 哪一卷更让你有追更欲？有没有出戏、过油或不够过瘾的地方需要继续微调 Prompt / 节奏？
+2. 如果你对这套结构与成稿手感满意，下一步我们可以：① 用你的真实 DeepSeek API 跑一次端到端复测（预估 3 章约 ¥0.28），或 ② 直接进入 **Stage 2**（服务端 SSE 流式吐字 + 前端 `LobbyView` / `PilotView` / `ReaderView` 电路板物理隔离与静谧美学重构）。

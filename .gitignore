@@ -5,6 +5,7 @@ data/*.db
 data/*.db-shm
 data/*.db-wal
 data/v2-samples/
+data/v3-longrun/
 .obsidian/
 .DS_Store
 *.log
