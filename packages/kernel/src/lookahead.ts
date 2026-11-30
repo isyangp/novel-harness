@@ -28,17 +28,106 @@ export class LookAheadQueueService extends Service {
     return `${projectId}:${branchId}`;
   }
 
-  getStatus(projectId: string, branchId: string): LookAheadJobStatus {
-    const existing = this.jobs.get(this.key(projectId, branchId));
-    if (existing) return existing;
+  private getBranchHeadState(branchId: string): {
+    headChapterId: string | null;
+    headChapterNumber: number;
+    expectedNextChapterNumber: number;
+    revision: number;
+  } {
+    const branch = this.store.getBranch(branchId);
+    const headChapterId = branch?.headChapterId ?? null;
+    const headChapter = headChapterId ? this.store.getChapter(headChapterId) : null;
+    const headChapterNumber = headChapter?.chapterNumber ?? 0;
+    return {
+      headChapterId,
+      headChapterNumber,
+      expectedNextChapterNumber: headChapterNumber + 1,
+      revision: this.store.getBranchRevision(branchId),
+    };
+  }
+
+  private buildIdleStatus(
+    projectId: string,
+    branchId: string,
+    head: ReturnType<LookAheadQueueService['getBranchHeadState']>,
+  ): LookAheadJobStatus {
     return {
       projectId,
       branchId,
-      targetChapterNumber: 0,
-      revision: this.store.getBranchRevision(branchId),
+      afterChapterId: head.headChapterId ?? undefined,
+      targetChapterNumber: head.headChapterId ? head.expectedNextChapterNumber : 0,
+      revision: head.revision,
       status: 'idle',
       updatedAt: new Date().toISOString(),
     };
+  }
+
+  /**
+   * Returns LookAhead status strictly grounded in the branch's ACTUAL current head chapter & revision.
+   * NEVER reports `ready` (or stale `producing`/`error`) for a superseded parent chapter!
+   */
+  getStatus(projectId: string, branchId: string): LookAheadJobStatus {
+    const head = this.getBranchHeadState(branchId);
+    const existing = this.jobs.get(this.key(projectId, branchId));
+    if (!existing) {
+      return this.buildIdleStatus(projectId, branchId, head);
+    }
+
+    if (existing.status === 'invalidated') {
+      return existing.revision === head.revision
+        ? existing
+        : this.buildIdleStatus(projectId, branchId, head);
+    }
+
+    if (existing.status === 'idle') {
+      return {
+        ...existing,
+        afterChapterId: head.headChapterId ?? undefined,
+        targetChapterNumber: head.headChapterId ? head.expectedNextChapterNumber : 0,
+        revision: head.revision,
+      };
+    }
+
+    const matchesCurrentHead =
+      Boolean(head.headChapterId) &&
+      existing.afterChapterId === head.headChapterId &&
+      existing.targetChapterNumber === head.expectedNextChapterNumber &&
+      existing.revision === head.revision;
+
+    if (!matchesCurrentHead) {
+      return this.buildIdleStatus(projectId, branchId, head);
+    }
+
+    if (existing.status === 'ready') {
+      const cached = this.store.getPreproducedChapter(
+        projectId,
+        branchId,
+        head.headChapterId!,
+        head.revision,
+      );
+      if (!cached || cached.chapterNumber !== head.expectedNextChapterNumber) {
+        return this.buildIdleStatus(projectId, branchId, head);
+      }
+    }
+
+    return existing;
+  }
+
+  /**
+   * Called on foreground cache miss / rejection when foreground takes over chapter production.
+   * Aborts any slow in-flight background job, clears stale preproduced rows, and resets status to idle
+   * so an older parent chapter job can never overwrite `preproduced_chapters` or show ghost-ready.
+   */
+  cancelForForegroundTakeover(projectId: string, branchId: string): void {
+    const k = this.key(projectId, branchId);
+    const controller = this.controllers.get(k);
+    if (controller) {
+      controller.abort();
+      this.controllers.delete(k);
+    }
+    this.store.clearPreproducedChapters(branchId);
+    const head = this.getBranchHeadState(branchId);
+    this.jobs.set(k, this.buildIdleStatus(projectId, branchId, head));
   }
 
   /**
@@ -52,9 +141,11 @@ export class LookAheadQueueService extends Service {
       this.controllers.delete(k);
     }
     this.store.clearPreproducedChapters(branchId);
+    const head = this.getBranchHeadState(branchId);
     this.jobs.set(k, {
       projectId,
       branchId,
+      afterChapterId: head.headChapterId ?? undefined,
       targetChapterNumber: 0,
       revision: newRevision,
       status: 'invalidated',
@@ -64,7 +155,8 @@ export class LookAheadQueueService extends Service {
 
   /**
    * Schedules background silent pre-production of Chapter N+1.
-   * Guarded by branch revision to avoid race conditions when user issues Walkie-Talkie directives.
+   * Guarded by BOTH branch revision AND actual branch `headChapterId` so superseded parent jobs
+   * can never write stale chapters into `preproduced_chapters` or surface ghost-ready status.
    */
   schedule(
     projectId: string,
@@ -73,15 +165,24 @@ export class LookAheadQueueService extends Service {
     targetChapterNumber: number,
     producer: PreproduceTaskFn,
   ): void {
-    const revision = this.store.getBranchRevision(branchId);
+    const head = this.getBranchHeadState(branchId);
+    if (
+      head.headChapterId !== afterChapterId ||
+      targetChapterNumber !== head.expectedNextChapterNumber
+    ) {
+      return;
+    }
+
+    const revision = head.revision;
     const k = this.key(projectId, branchId);
 
-    // Already ready for this exact chapter + revision
+    // Already ready for this exact current parent chapter + revision
     const cached = this.store.getPreproducedChapter(projectId, branchId, afterChapterId, revision);
-    if (cached) {
+    if (cached && cached.chapterNumber === targetChapterNumber) {
       this.jobs.set(k, {
         projectId,
         branchId,
+        afterChapterId,
         targetChapterNumber,
         revision,
         status: 'ready',
@@ -99,6 +200,7 @@ export class LookAheadQueueService extends Service {
     this.jobs.set(k, {
       projectId,
       branchId,
+      afterChapterId,
       targetChapterNumber,
       revision,
       status: 'producing',
@@ -113,9 +215,15 @@ export class LookAheadQueueService extends Service {
           signal: controller.signal,
         });
 
-        // Verify revision didn't change while generating (race protection!)
-        const currentRev = this.store.getBranchRevision(branchId);
-        if (controller.signal.aborted || currentRev !== revision) {
+        // Verify abort, controller ownership, branch revision, AND actual headChapterId didn't move past `afterChapterId`!
+        const liveHead = this.getBranchHeadState(branchId);
+        if (
+          controller.signal.aborted ||
+          this.controllers.get(k) !== controller ||
+          liveHead.revision !== revision ||
+          liveHead.headChapterId !== afterChapterId ||
+          chapter.chapterNumber !== liveHead.expectedNextChapterNumber
+        ) {
           return;
         }
 
@@ -125,6 +233,7 @@ export class LookAheadQueueService extends Service {
         this.jobs.set(k, {
           projectId,
           branchId,
+          afterChapterId,
           targetChapterNumber,
           revision,
           status: 'ready',
@@ -132,10 +241,19 @@ export class LookAheadQueueService extends Service {
           updatedAt: new Date().toISOString(),
         });
       } catch (err) {
-        if (controller.signal.aborted) return;
+        const liveHead = this.getBranchHeadState(branchId);
+        if (
+          controller.signal.aborted ||
+          this.controllers.get(k) !== controller ||
+          liveHead.revision !== revision ||
+          liveHead.headChapterId !== afterChapterId
+        ) {
+          return;
+        }
         this.jobs.set(k, {
           projectId,
           branchId,
+          afterChapterId,
           targetChapterNumber,
           revision,
           status: 'error',
@@ -151,22 +269,28 @@ export class LookAheadQueueService extends Service {
   }
 
   /**
-   * Claims a ready pre-produced chapter if revision & parent still match.
+   * Claims a ready pre-produced chapter ONLY if current branch head, target chapter number, and revision still match.
    */
   claimReadyChapter(
     projectId: string,
     branchId: string,
     afterChapterId: string,
   ): ChapterNode | null {
-    const revision = this.store.getBranchRevision(branchId);
-    const cached = this.store.getPreproducedChapter(projectId, branchId, afterChapterId, revision);
-    if (!cached) return null;
+    const head = this.getBranchHeadState(branchId);
+    if (head.headChapterId !== afterChapterId) {
+      return null;
+    }
+    const cached = this.store.getPreproducedChapter(projectId, branchId, afterChapterId, head.revision);
+    if (!cached || cached.chapterNumber !== head.expectedNextChapterNumber) {
+      return null;
+    }
     this.store.clearPreproducedChapters(branchId);
     this.jobs.set(this.key(projectId, branchId), {
       projectId,
       branchId,
+      afterChapterId: cached.id,
       targetChapterNumber: cached.chapterNumber + 1,
-      revision,
+      revision: head.revision,
       status: 'idle',
       updatedAt: new Date().toISOString(),
     });

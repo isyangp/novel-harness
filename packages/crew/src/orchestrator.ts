@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import { Context, Service } from '@deepseek-ai/cordis';
 import type {
+  ArchivedVolumeRecord,
   BookDnaCard,
   ChapterNode,
   ChapterTelemetry,
   CharacterSecretDiary,
   CharacterState,
+  CodexEntry,
   DirectorDirective,
   EmpathyIntakeChoice,
   EmpathyIntakeSession,
@@ -16,6 +18,7 @@ import type {
   PilotBatch,
   PresentationMode,
   ProjectDetailResponse,
+  RecentChapterSummary,
   SeedCharacterSpec,
   StepTelemetry,
   StoryBranch,
@@ -23,15 +26,22 @@ import type {
   StoryProject,
   StoryWorkspaceSnapshot,
   UnpaidDebt,
+  WorkspaceManualEditableField,
   WorldSecret,
   WorldSnapshot,
 } from '@novel-harness/contracts';
 import type { ModelStreamCallbacks } from '@novel-harness/kernel';
 import '@novel-harness/kernel';
+import { isLengthTruncationError } from './utils/llmJson.js';
 import { getHookCardById, getPresetById } from './catalog.js';
 import { adaptiveDispatcherPlugin } from './harness/adaptiveDispatcher.js';
-import { asyncScribePlugin } from './harness/asyncScribe.js';
-import { contextAssemblerPlugin } from './harness/contextAssembler.js';
+import { asyncScribePlugin, restoreArchivedVolume } from './harness/asyncScribe.js';
+import {
+  contextAssemblerPlugin,
+  getActiveRecentProseMode,
+  getTargetRecentProseWindow,
+  type RecentChapterInput,
+} from './harness/contextAssembler.js';
 import { directStreamWriterPlugin } from './harness/directStreamWriter.js';
 import { offstageActorPlugin } from './harness/offstageActor.js';
 import { actorSandboxPlugin } from './plugins/actorSandbox.js';
@@ -206,14 +216,32 @@ export class StoryCrewOrchestrator extends Service {
 
   async startEmpathyIntake(
     query: string,
-    signal?: AbortSignal,
+    optionsOrSignal?:
+      | AbortSignal
+      | {
+          userExcerpt?: string;
+          flowMode?: 'formal' | 'legacy';
+          maxRounds?: number;
+          signal?: AbortSignal;
+        },
   ): Promise<{ session: EmpathyIntakeSession; telemetrySteps: StepTelemetry[] }> {
-    return this.ctx.empathyIntake.startIntake(query, signal);
+    return this.ctx.empathyIntake.startIntake(query, optionsOrSignal);
+  }
+
+  async advanceEmpathyIntake(params: {
+    sessionId: string;
+    choice?: EmpathyIntakeChoice;
+    choices?: EmpathyIntakeChoice[];
+    userExcerpt?: string;
+    signal?: AbortSignal;
+  }): Promise<{ session: EmpathyIntakeSession; telemetrySteps: StepTelemetry[] }> {
+    return this.ctx.empathyIntake.advanceIntake(params);
   }
 
   async commitEmpathyIntake(params: {
     sessionId?: string;
     queryFallback?: string;
+    userExcerpt?: string;
     choices?: EmpathyIntakeChoice[];
     skipAll?: boolean;
     signal?: AbortSignal;
@@ -239,6 +267,7 @@ export class StoryCrewOrchestrator extends Service {
         evocativeQuote: committed.epigraph,
         moodWhisper: '',
         optionalTweaks: [],
+        referenceSources: committed.referenceSources.length > 0 ? committed.referenceSources : undefined,
       },
       customization: {
         worldStage: committed.worldStage,
@@ -292,18 +321,34 @@ export class StoryCrewOrchestrator extends Service {
     };
   }
 
-  private buildRecentProseTail(branchId: string): string {
+  /**
+   * Single shared lineage reader for both foreground hot-write and LookAhead.
+   * Uses `canon.getChapterLineage(branchId)` so forked branches only see ancestors + own branch.
+   */
+  private collectV3RecentChapters(
+    branchId: string,
+    parentChapterId: string | null,
+  ): RecentChapterInput[] {
+    if (!parentChapterId) return [];
     const lineage = this.ctx.canon.getChapterLineage(branchId);
-    if (lineage.length === 0) return '';
-    const recentTwo = lineage.slice(-2);
-    const joined = recentTwo
-      .map((ch) => `【${ch.title}】\n${ch.content}`)
-      .join('\n\n');
-    return joined.slice(-1800);
+    if (lineage.length === 0) return [];
+    const parentIdx = lineage.findIndex((ch) => ch.id === parentChapterId);
+    const bounded = parentIdx >= 0 ? lineage.slice(0, parentIdx + 1) : lineage;
+    return bounded.slice(-2).map((ch) => ({
+      chapterNumber: ch.chapterNumber,
+      title: ch.title,
+      content: ch.content,
+    }));
   }
 
   /**
-   * Executes v3.0 Cold Path asynchronously (AsyncScribe + Volume Compaction + AdaptiveDispatcher + LookAhead).
+   * Executes v3.0 Cold Path asynchronously (AsyncScribe -> stepwise persist -> AdaptiveDispatcher -> LookAhead).
+   * - Persists Stage 1 (Scribe) before Stage 2 (Dispatcher) so a Dispatcher failure never drops extracted memory.
+   * - If Stage 1 (Scribe) still fails after its bounded length-truncation retry:
+   *   1. NEVER fabricates fake standin summaries/Codex entries to impersonate success.
+   *   2. Persists explicit recoverable/retryable state (`chapter.scribeState` + `workspace.pendingScribeBackfill`)
+   *      while keeping Chapter N's real prose and prior workspace intact.
+   *   3. Still schedules LookAhead for Chapter N+1 so serial reading & full-prose continuation are NOT blocked!
    */
   private async executeV3ColdPath(params: {
     project: StoryProject;
@@ -315,39 +360,109 @@ export class StoryCrewOrchestrator extends Service {
     const { project, branchId, chapter, scheduleLookAhead, signal } = params;
     const baseWorkspace = chapter.worldSnapshot.workspace;
     if (!baseWorkspace) return chapter;
+    if (signal?.aborted) return chapter;
 
-    const scribeRes = await this.ctx.asyncScribe.processChapter({
-      workspace: baseWorkspace,
-      chapterNumber: chapter.chapterNumber,
-      chapterTitle: chapter.title,
-      chapterContent: chapter.content,
-      signal,
-    });
+    const isStoredInCanon = Boolean(this.ctx.canon.getChapter(chapter.id));
+    let scribeRes: Awaited<ReturnType<StoryCrewOrchestrator['ctx']['asyncScribe']['processChapter']>> | null =
+      null;
 
-    const dispatchRes = await this.ctx.adaptiveDispatcher.maybeUpdateWhisper({
-      bookTitle: project.title,
-      workspace: scribeRes.workspace,
-      compactionTriggered: scribeRes.compactionTriggered,
-      signal,
-    });
+    try {
+      scribeRes = await this.ctx.asyncScribe.processChapter({
+        workspace: baseWorkspace,
+        chapterNumber: chapter.chapterNumber,
+        chapterId: chapter.id,
+        chapterTitle: chapter.title,
+        chapterContent: chapter.content,
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted) {
+        throw err;
+      }
+      const now = new Date().toISOString();
+      const errorCategory =
+        err && typeof err === 'object' && typeof (err as { category?: unknown }).category === 'string'
+          ? String((err as { category: string }).category)
+          : err instanceof Error
+            ? err.name
+            : 'scribe_error';
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[NovelHarness v3 ColdPath Scribe Failed - marked failed_retryable, LookAhead unblocked] ch=${chapter.chapterNumber}:`,
+        errorMessage,
+      );
 
-    chapter.worldSnapshot.workspace = dispatchRes.workspace;
-    chapter.worldSnapshot.recentSummary = dispatchRes.workspace.recentSummaries
+      const preservedWorkspace = structuredClone(baseWorkspace);
+      const existingBackfill = (preservedWorkspace.pendingScribeBackfill ?? []).filter(
+        (item) => item.chapterId !== chapter.id && item.chapterNumber !== chapter.chapterNumber,
+      );
+      preservedWorkspace.pendingScribeBackfill = [
+        ...existingBackfill,
+        {
+          chapterId: chapter.id,
+          chapterNumber: chapter.chapterNumber,
+          title: chapter.title,
+          errorCategory,
+          errorMessage,
+          failedAt: now,
+        },
+      ].sort((a, b) => a.chapterNumber - b.chapterNumber);
+
+      chapter.worldSnapshot.workspace = preservedWorkspace;
+      chapter.scribeState = {
+        status: 'failed_retryable',
+        attempts:
+          err && typeof err === 'object' && typeof (err as { attempts?: unknown }).attempts === 'number'
+            ? Number((err as { attempts: number }).attempts)
+            : isLengthTruncationError(err)
+              ? 2
+              : 1,
+        errorCategory,
+        errorMessage,
+        updatedAt: now,
+      };
+
+      if (isStoredInCanon) {
+        this.ctx.canon.updateChapter(chapter);
+        if (scheduleLookAhead) {
+          this.triggerLookAhead(project.id, branchId, chapter);
+        }
+      }
+      return chapter;
+    }
+
+    if (signal?.aborted) return chapter;
+
+    const now = new Date().toISOString();
+    // Clear any prior retryable backfill entry for this chapter upon real Scribe success
+    if (scribeRes.workspace.pendingScribeBackfill?.length) {
+      const remaining = scribeRes.workspace.pendingScribeBackfill.filter(
+        (item) => item.chapterId !== chapter.id && item.chapterNumber !== chapter.chapterNumber,
+      );
+      scribeRes.workspace.pendingScribeBackfill = remaining.length > 0 ? remaining : undefined;
+    }
+
+    chapter.worldSnapshot.workspace = scribeRes.workspace;
+    chapter.worldSnapshot.recentSummary = scribeRes.workspace.recentSummaries
       .map((s) => `第${s.chapterNumber}章：${s.summary}`)
       .join('\n');
     chapter.cliffhangerHook = scribeRes.cliffhangerHook;
     chapter.compactionTriggered = scribeRes.compactionTriggered;
-    chapter.dispatcherTriggered = dispatchRes.triggered;
+    chapter.volumeTransitionTriggered = scribeRes.volumeTransitionTriggered;
+    chapter.scribeState = {
+      status: 'completed',
+      attempts: Math.max(1, scribeRes.telemetrySteps.length),
+      updatedAt: now,
+    };
 
-    const mergedSteps = [
+    const afterScribeSteps = [
       ...chapter.telemetry.steps,
       ...scribeRes.telemetrySteps,
-      ...dispatchRes.telemetrySteps,
     ];
-    chapter.telemetry = aggregateTelemetry(mergedSteps, 0);
+    chapter.telemetry = aggregateTelemetry(afterScribeSteps, 0);
 
-    // Only persist back if this chapter is already stored in `chapters` (not during preproduced buffer!)
-    if (this.ctx.canon.getChapter(chapter.id)) {
+    if (isStoredInCanon) {
+      // Stage 1 atomic persist: never lose Scribe extraction even if Stage 2 Dispatcher fails!
       this.ctx.canon.updateChapter(chapter);
       if (scribeRes.compactionTriggered) {
         this.ctx.canon.appendEvent(
@@ -357,14 +472,44 @@ export class StoryCrewOrchestrator extends Service {
           'VOLUME_COMPACTED',
           {
             chapterId: chapter.id,
-            milestonesLength: dispatchRes.workspace.volumeMilestonesMd.length,
-            remainingSummaries: dispatchRes.workspace.recentSummaries.length,
+            volumeTransitionTriggered: scribeRes.volumeTransitionTriggered,
+            archivedVolumeId: scribeRes.archivedVolume?.id,
+            recentProseWindowChapters: scribeRes.workspace.recentProseWindowChapters ?? 2,
+            milestonesLength: scribeRes.workspace.volumeMilestonesMd.length,
+            remainingSummaries: scribeRes.workspace.recentSummaries.length,
           },
         );
       }
-      if (scheduleLookAhead) {
-        this.triggerLookAhead(project.id, branchId, chapter);
+    }
+
+    try {
+      const dispatchRes = await this.ctx.adaptiveDispatcher.maybeUpdateWhisper({
+        bookTitle: project.title,
+        workspace: scribeRes.workspace,
+        compactionTriggered: scribeRes.compactionTriggered,
+        volumeTransitionTriggered: scribeRes.volumeTransitionTriggered,
+        signal,
+      });
+
+      chapter.worldSnapshot.workspace = dispatchRes.workspace;
+      chapter.dispatcherTriggered = dispatchRes.triggered;
+      chapter.telemetry = aggregateTelemetry(
+        [...afterScribeSteps, ...dispatchRes.telemetrySteps],
+        0,
+      );
+
+      if (isStoredInCanon) {
+        this.ctx.canon.updateChapter(chapter);
       }
+    } catch (err) {
+      if (signal?.aborted) {
+        throw err;
+      }
+      console.error('[NovelHarness v3 ColdPath Dispatcher Error - Scribe state preserved]', err);
+    }
+
+    if (isStoredInCanon && scheduleLookAhead) {
+      this.triggerLookAhead(project.id, branchId, chapter);
     }
 
     return chapter;
@@ -373,6 +518,8 @@ export class StoryCrewOrchestrator extends Service {
   /**
    * Produces a v3 `webnovel-flow` chapter in hot-path (single strong-model SSE stream, ZERO rewrite loops)
    * and either awaits or detaches the background cold path.
+   * Both foreground hot-write (`produceNextChapterStream`) and LookAhead (`triggerLookAhead`)
+   * converge here and share the exact same recent-chapter context assembly path.
    */
   private async runV3MinimalPipeline(params: {
     project: StoryProject;
@@ -380,7 +527,6 @@ export class StoryCrewOrchestrator extends Service {
     baseSnapshot: WorldSnapshot;
     parentChapterId: string | null;
     nextChapterNumber: number;
-    recentProseTail: string;
     callbacks?: ModelStreamCallbacks;
     signal?: AbortSignal;
     runColdPathInline: boolean;
@@ -391,7 +537,6 @@ export class StoryCrewOrchestrator extends Service {
       baseSnapshot,
       parentChapterId,
       nextChapterNumber,
-      recentProseTail,
       callbacks,
       signal,
       runColdPathInline,
@@ -409,11 +554,18 @@ export class StoryCrewOrchestrator extends Service {
           pendingReaderNotes: [],
         };
 
+    const recentChapters = this.collectV3RecentChapters(branchId, parentChapterId);
+    const recentProseTail = recentChapters
+      .map((ch) => `【${ch.title}】\n${ch.content}`)
+      .join('\n\n')
+      .slice(-1800);
+
     const written = await this.ctx.directStreamWriter.writeChapterStream({
       project,
       workspace,
       nextChapterNumber,
       recentProseTail,
+      recentChapters,
       callbacks,
       signal,
     });
@@ -451,8 +603,11 @@ export class StoryCrewOrchestrator extends Service {
       pipelineVersion: 'v3',
       codexActivatedIds: written.activatedCodexIds,
       compactionTriggered: false,
+      volumeTransitionTriggered: false,
       dispatcherTriggered: false,
       streamed: true,
+      recentProseMode: written.recentProseMode,
+      recentProseWindowChapters: written.recentProseWindowChapters,
       createdAt: new Date().toISOString(),
     };
 
@@ -504,34 +659,83 @@ export class StoryCrewOrchestrator extends Service {
       preproduced = this.ctx.lookAhead.claimReadyChapter(projectId, targetBranchId, parentChapterId);
     }
 
+    const baseSnapshot = this.ctx.canon.getActiveSnapshot(projectId, targetBranchId);
+
+    // Reject preproduced cache generated under a different recentProseMode or window size
+    // (missing mode tag = legacy_tail for backward compatibility with older SQLite caches).
+    if (preproduced && this.isV3WorkspaceProject(project, preproduced.worldSnapshot)) {
+      const activeMode = getActiveRecentProseMode();
+      const preproducedMode = preproduced.recentProseMode ?? 'legacy_tail';
+      const expectedWindow = baseSnapshot.workspace
+        ? getTargetRecentProseWindow(baseSnapshot.workspace)
+        : 2;
+      const preproducedWindow = preproduced.recentProseWindowChapters ?? 2;
+      if (
+        preproducedMode !== activeMode ||
+        (activeMode === 'recent_full' && preproducedWindow !== expectedWindow)
+      ) {
+        preproduced = null;
+      }
+    }
+
     if (preproduced) {
       if (options?.callbacks?.onToken) {
         const fullMd = `# ${preproduced.title}\n\n${preproduced.content}`;
         options.callbacks.onToken(fullMd);
       }
       this.ctx.canon.appendChapter(preproduced);
+      if (preproduced.compactionTriggered && preproduced.worldSnapshot.workspace) {
+        const ws = preproduced.worldSnapshot.workspace;
+        const latestArchive = ws.archivedVolumes?.[ws.archivedVolumes.length - 1];
+        this.ctx.canon.appendEvent(
+          project.id,
+          targetBranchId,
+          preproduced.chapterNumber,
+          'VOLUME_COMPACTED',
+          {
+            chapterId: preproduced.id,
+            volumeTransitionTriggered: Boolean(preproduced.volumeTransitionTriggered),
+            archivedVolumeId: latestArchive?.id,
+            recentProseWindowChapters: ws.recentProseWindowChapters ?? 2,
+            milestonesLength: ws.volumeMilestonesMd.length,
+            remainingSummaries: ws.recentSummaries.length,
+            fromPreproduced: true,
+          },
+        );
+      }
       project.updatedAt = new Date().toISOString();
       this.ctx.canon.updateProject(project);
       this.triggerLookAhead(projectId, targetBranchId, preproduced);
       return preproduced;
     }
 
-    const baseSnapshot = this.ctx.canon.getActiveSnapshot(projectId, targetBranchId);
+    // Foreground cache miss (or stale mode/window rejection):
+    // Take over immediately by cancelling any slow in-flight LookAhead job for the current parent chapter
+    // so it cannot finish later and overwrite `preproduced_chapters` or show ghost-ready for the next chapter!
+    this.ctx.lookAhead.cancelForForegroundTakeover(projectId, targetBranchId);
 
     // 2. v3 `webnovel-flow` hot-path + async cold-path
     if (this.isV3WorkspaceProject(project, baseSnapshot)) {
-      const recentProseTail = this.buildRecentProseTail(targetBranchId);
+      const startRevision = this.ctx.canon.getBranchRevision(targetBranchId);
       const chapter = await this.runV3MinimalPipeline({
         project,
         branchId: targetBranchId,
         baseSnapshot,
         parentChapterId,
         nextChapterNumber,
-        recentProseTail,
         callbacks: options?.callbacks,
         signal: options?.signal,
         runColdPathInline: false,
       });
+
+      // Preserve any concurrent manual workspace edits or reader notes saved while streaming!
+      const latestRevision = this.ctx.canon.getBranchRevision(targetBranchId);
+      if (latestRevision !== startRevision) {
+        const latestSnap = this.ctx.canon.getActiveSnapshot(projectId, targetBranchId);
+        if (latestSnap.workspace) {
+          chapter.worldSnapshot.workspace = structuredClone(latestSnap.workspace);
+        }
+      }
 
       this.ctx.canon.appendChapter(chapter);
       project.updatedAt = new Date().toISOString();
@@ -622,16 +826,23 @@ export class StoryCrewOrchestrator extends Service {
     );
     this.ctx.lookAhead.invalidate(params.projectId, branchId, revision);
 
-    const dispatched = await this.ctx.adaptiveDispatcher.maybeUpdateWhisper({
-      bookTitle: project.title,
-      workspace,
-      compactionTriggered: false,
-    });
+    let dispatchedWorkspace = workspace;
+    try {
+      const dispatched = await this.ctx.adaptiveDispatcher.maybeUpdateWhisper({
+        bookTitle: project.title,
+        workspace,
+        compactionTriggered: false,
+        volumeTransitionTriggered: false,
+      });
+      dispatchedWorkspace = dispatched.workspace;
+    } catch (err) {
+      console.error('[NovelHarness v3 SubmitReaderNote Dispatcher Error - note preserved]', err);
+    }
 
     const saved = this.ctx.canon.saveWorkspaceOverride(
       params.projectId,
       branchId,
-      dispatched.workspace,
+      dispatchedWorkspace,
       'reader_note_dispatch',
     );
     this.ctx.lookAhead.invalidate(params.projectId, branchId, saved.revision);
@@ -642,7 +853,7 @@ export class StoryCrewOrchestrator extends Service {
     }
 
     return {
-      workspace: dispatched.workspace,
+      workspace: dispatchedWorkspace,
       detail: this.getProjectDetailForPresentation(params.projectId, 'reader'),
     };
   }
@@ -690,6 +901,8 @@ export class StoryCrewOrchestrator extends Service {
   /**
    * Root Mode Only: saves edits to `01_soul.md`, `02_codex`, `03_timeline`, or `04_whisper.md`
    * strictly isolated to the target branch without ever mutating parent branches!
+   * Diffs modified entries/fields against current workspace and tags `manuallyEdited` / `manualEditedFields`
+   * so background Scribe/Compaction/Dispatcher NEVER overwrite or auto-archive human edits.
    */
   async updateBranchWorkspace(params: {
     projectId: string;
@@ -702,13 +915,92 @@ export class StoryCrewOrchestrator extends Service {
     await this.waitForColdPath(params.projectId, targetBranchId);
 
     const { workspace: current } = await this.getBranchWorkspace(params.projectId, targetBranchId);
+    const now = new Date().toISOString();
+
+    const currentCodexById = new Map<string, CodexEntry>(current.codex.map((e) => [e.id, e]));
+    const nextCodex: CodexEntry[] = params.patch.codex
+      ? params.patch.codex.map((incoming) => {
+          const prev = currentCodexById.get(incoming.id);
+          const changed =
+            !prev ||
+            prev.title !== incoming.title ||
+            prev.category !== incoming.category ||
+            prev.summary !== incoming.summary ||
+            (prev.detail ?? '') !== (incoming.detail ?? '') ||
+            prev.status !== incoming.status ||
+            Boolean(prev.alwaysActive) !== Boolean(incoming.alwaysActive) ||
+            JSON.stringify(prev.aliases) !== JSON.stringify(incoming.aliases) ||
+            JSON.stringify(prev.keyQuotes ?? []) !== JSON.stringify(incoming.keyQuotes ?? []);
+
+          if (incoming.manuallyEdited === false) {
+            return { ...incoming, manuallyEdited: false };
+          }
+          if (changed) {
+            return {
+              ...incoming,
+              manuallyEdited: true,
+              manualUpdatedAt: now,
+              ...(incoming.status !== 'archived'
+                ? { archivedAtChapter: undefined, archivedReason: undefined }
+                : {}),
+            };
+          }
+          return {
+            ...incoming,
+            manuallyEdited: prev?.manuallyEdited,
+            manualUpdatedAt: prev?.manualUpdatedAt,
+          };
+        })
+      : current.codex;
+
+    const currentSummaryByCh = new Map<number, RecentChapterSummary>(
+      current.recentSummaries.map((s) => [s.chapterNumber, s]),
+    );
+    const nextSummaries: RecentChapterSummary[] = params.patch.recentSummaries
+      ? params.patch.recentSummaries.map((incoming) => {
+          const prev = currentSummaryByCh.get(incoming.chapterNumber);
+          const changed =
+            !prev ||
+            prev.title !== incoming.title ||
+            prev.summary !== incoming.summary ||
+            JSON.stringify(prev.keyQuotes ?? []) !== JSON.stringify(incoming.keyQuotes ?? []);
+          if (incoming.manuallyEdited === false) {
+            return { ...incoming, manuallyEdited: false };
+          }
+          if (changed) {
+            return { ...incoming, manuallyEdited: true };
+          }
+          return { ...incoming, manuallyEdited: prev?.manuallyEdited };
+        })
+      : current.recentSummaries;
+
+    const manualFields = new Set<WorkspaceManualEditableField>(current.manualEditedFields ?? []);
+    const trackedFields: WorkspaceManualEditableField[] = [
+      'soulMd',
+      'creativeBrief',
+      'volumeMilestonesMd',
+      'whisperMd',
+    ];
+    for (const field of trackedFields) {
+      if (params.patch[field] !== undefined && params.patch[field] !== current[field]) {
+        if (field === 'whisperMd' && !String(params.patch[field] ?? '').trim()) {
+          manualFields.delete('whisperMd');
+        } else {
+          manualFields.add(field);
+        }
+      }
+    }
+
     const nextWorkspace: StoryWorkspaceSnapshot = {
       ...current,
       ...params.patch,
       version: 3,
-      codex: params.patch.codex ?? current.codex,
-      recentSummaries: params.patch.recentSummaries ?? current.recentSummaries,
+      codex: nextCodex,
+      recentSummaries: nextSummaries,
       pendingReaderNotes: params.patch.pendingReaderNotes ?? current.pendingReaderNotes,
+      archivedVolumes: params.patch.archivedVolumes ?? current.archivedVolumes,
+      manualEditedFields:
+        manualFields.size > 0 ? Array.from(manualFields) : undefined,
     };
 
     const { revision } = this.ctx.canon.saveWorkspaceOverride(
@@ -725,6 +1017,158 @@ export class StoryCrewOrchestrator extends Service {
     }
 
     return { branchId: targetBranchId, workspace: nextWorkspace, revision };
+  }
+
+  /**
+   * Root Mode Only: restores a folded volume archive back into `recentSummaries`
+   * and reactivates auto-archived Codex entries from that volume boundary.
+   */
+  async restoreArchivedVolume(params: {
+    projectId: string;
+    branchId?: string;
+    archiveId?: string;
+  }): Promise<{
+    branchId: string;
+    workspace: StoryWorkspaceSnapshot;
+    restoredVolume: ArchivedVolumeRecord | null;
+    revision: number;
+  }> {
+    const project = this.ctx.canon.getProject(params.projectId);
+    if (!project) throw new Error(`项目不存在: ${params.projectId}`);
+    const targetBranchId = params.branchId || project.activeBranchId;
+    await this.waitForColdPath(params.projectId, targetBranchId);
+
+    const { workspace: current } = await this.getBranchWorkspace(params.projectId, targetBranchId);
+    const { workspace: restoredWs, restoredVolume } = restoreArchivedVolume(
+      current,
+      params.archiveId,
+    );
+    if (!restoredVolume) {
+      return {
+        branchId: targetBranchId,
+        workspace: current,
+        restoredVolume: null,
+        revision: this.ctx.canon.getBranchRevision(targetBranchId),
+      };
+    }
+
+    const { revision } = this.ctx.canon.saveWorkspaceOverride(
+      params.projectId,
+      targetBranchId,
+      restoredWs,
+      'restore_archived_volume',
+    );
+    this.ctx.lookAhead.invalidate(params.projectId, targetBranchId, revision);
+
+    const lineage = this.ctx.canon.getChapterLineage(targetBranchId);
+    if (lineage.length > 0) {
+      this.triggerLookAhead(params.projectId, targetBranchId, lineage[lineage.length - 1]);
+    }
+
+    return {
+      branchId: targetBranchId,
+      workspace: restoredWs,
+      restoredVolume,
+      revision,
+    };
+  }
+
+  /**
+   * Explicitly retries cold-path AsyncScribe for a chapter whose background scribe previously failed
+   * (`scribeState.status === 'failed_retryable'`), without replaying chapter prose generation:
+   * - If newer chapters already exist (`chapterNumber < headChapter.chapterNumber`): runs in strict
+   *   `historical_backfill` mode, backfilling ONLY the chapter-ordered summary + prose-verified quote anchors
+   *   without rolling back current character states, touching active reader notes, or triggering volume shifts.
+   * - If retrying the current head chapter: runs full Scribe extraction cleanly.
+   */
+  async retryChapterScribe(params: {
+    projectId: string;
+    chapterId: string;
+    signal?: AbortSignal;
+  }): Promise<{
+    chapter: ChapterNode;
+    workspace: StoryWorkspaceSnapshot;
+    revision: number;
+    mode: 'head_full' | 'historical_backfill';
+  }> {
+    const project = this.ctx.canon.getProject(params.projectId);
+    if (!project) throw new Error(`项目不存在: ${params.projectId}`);
+
+    const stored = this.ctx.canon.getChapter(params.chapterId);
+    if (!stored || stored.projectId !== params.projectId) {
+      throw new Error(`章节不存在: ${params.chapterId}`);
+    }
+
+    const branchId = stored.branchId;
+    await this.waitForColdPath(params.projectId, branchId);
+
+    const freshChapter = this.ctx.canon.getChapter(params.chapterId) ?? stored;
+    const { workspace: activeWorkspace } = await this.getBranchWorkspace(params.projectId, branchId);
+    const lineage = this.ctx.canon.getChapterLineage(branchId);
+    const headChapter = lineage[lineage.length - 1];
+    const isHistoricalChapter = Boolean(
+      headChapter && freshChapter.chapterNumber < headChapter.chapterNumber,
+    );
+
+    const scribeRes = await this.ctx.asyncScribe.processChapter({
+      workspace: activeWorkspace,
+      chapterNumber: freshChapter.chapterNumber,
+      chapterId: freshChapter.id,
+      chapterTitle: freshChapter.title,
+      chapterContent: freshChapter.content,
+      historicalBackfill: isHistoricalChapter,
+      signal: params.signal,
+    });
+
+    const now = new Date().toISOString();
+    const cleanedBackfill = (scribeRes.workspace.pendingScribeBackfill ?? []).filter(
+      (item) =>
+        item.chapterId !== freshChapter.id &&
+        item.chapterNumber !== freshChapter.chapterNumber,
+    );
+    scribeRes.workspace.pendingScribeBackfill =
+      cleanedBackfill.length > 0 ? cleanedBackfill : undefined;
+
+    if (!freshChapter.cliffhangerHook) {
+      freshChapter.cliffhangerHook = scribeRes.cliffhangerHook;
+    }
+    freshChapter.scribeState = {
+      status: 'completed',
+      attempts: Math.max(1, scribeRes.telemetrySteps.length),
+      updatedAt: now,
+    };
+    freshChapter.telemetry = aggregateTelemetry(
+      [...freshChapter.telemetry.steps, ...scribeRes.telemetrySteps],
+      0,
+    );
+
+    if (!isHistoricalChapter && headChapter && headChapter.id === freshChapter.id) {
+      freshChapter.worldSnapshot.workspace = scribeRes.workspace;
+      freshChapter.worldSnapshot.recentSummary = scribeRes.workspace.recentSummaries
+        .map((s) => `第${s.chapterNumber}章：${s.summary}`)
+        .join('\n');
+      freshChapter.compactionTriggered = scribeRes.compactionTriggered;
+      freshChapter.volumeTransitionTriggered = scribeRes.volumeTransitionTriggered;
+    }
+    this.ctx.canon.updateChapter(freshChapter);
+
+    const { revision } = this.ctx.canon.saveWorkspaceOverride(
+      params.projectId,
+      branchId,
+      scribeRes.workspace,
+      isHistoricalChapter ? 'retry_chapter_scribe_historical_backfill' : 'retry_chapter_scribe',
+    );
+    this.ctx.lookAhead.invalidate(params.projectId, branchId, revision);
+    if (headChapter) {
+      this.triggerLookAhead(params.projectId, branchId, headChapter);
+    }
+
+    return {
+      chapter: freshChapter,
+      workspace: scribeRes.workspace,
+      revision,
+      mode: isHistoricalChapter ? 'historical_backfill' : 'head_full',
+    };
   }
 
   /**
@@ -820,7 +1264,11 @@ export class StoryCrewOrchestrator extends Service {
       rawDraftWordCount: undefined,
       codexActivatedIds: undefined,
       compactionTriggered: undefined,
+      volumeTransitionTriggered: undefined,
+      scribeState: undefined,
       dispatcherTriggered: undefined,
+      recentProseMode: undefined,
+      recentProseWindowChapters: undefined,
       criticReport: {
         passed: true,
         score: 0,
@@ -1301,7 +1749,6 @@ export class StoryCrewOrchestrator extends Service {
             baseSnapshot: snap,
             parentChapterId: latestChapter.id,
             nextChapterNumber: latestChapter.chapterNumber + 1,
-            recentProseTail: this.buildRecentProseTail(branchId),
             signal,
             runColdPathInline: true,
           });

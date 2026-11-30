@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type {
   CrewRole,
   HarnessProfileId,
@@ -7,10 +7,11 @@ import type {
   ProviderEndpointConfig,
   RegisteredPluginInfo,
 } from '@novel-harness/contracts';
-import { Check, X } from 'lucide-react';
+import { Check, HelpCircle, X } from 'lucide-react';
 import { api } from '../api';
 
 interface Props {
+  mode: 'models' | 'advanced';
   config: HarnessRuntimeConfig;
   plugins: RegisteredPluginInfo[];
   roleLabels: Record<CrewRole, { title: string; tier: 'creative' | 'fast'; desc: string }>;
@@ -46,7 +47,29 @@ const PROFILES: Array<{ id: HarnessProfileId; name: string; desc: string }> = [
   },
 ];
 
+const THREE_GIANTS_EXAMPLES = [
+  {
+    vendor: 'DeepSeek（官方）',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat（或 deepseek-reasoner）',
+    keyFormat: 'sk-xxxxxxxx（DeepSeek 开放平台申请）',
+  },
+  {
+    vendor: 'OpenAI（官方 / 兼容）',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4.1 / gpt-5（填写账号可用模型名）',
+    keyFormat: 'sk-proj-xxxxxxxx（OpenAI Platform 申请）',
+  },
+  {
+    vendor: 'Google Gemini（OpenAI 兼容端点）',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    model: 'gemini-2.5-pro / gemini-2.5-flash',
+    keyFormat: 'AIzaSyxxxxxxxx（Google AI Studio 申请）',
+  },
+];
+
 export const StudioConsoleModal: React.FC<Props> = ({
+  mode,
   config,
   plugins,
   roleLabels,
@@ -55,11 +78,40 @@ export const StudioConsoleModal: React.FC<Props> = ({
   onConfigUpdated,
   onNotify,
 }) => {
-  const [tab, setTab] = useState<'engines' | 'profile' | 'telemetry'>('engines');
+  const [tab, setTab] = useState<'profile' | 'telemetry'>('profile');
   const [draft, setDraft] = useState<HarnessRuntimeConfig>(() => structuredClone(config));
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
+
+  // Keyboard- and hover-accessible "?" popover for DeepSeek / OpenAI / Google Gemini
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [helpPinned, setHelpPinned] = useState(false);
+  const helpWrapRef = useRef<HTMLDivElement | null>(null);
+  const helpBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    setDraft(structuredClone(config));
+  }, [config]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (helpOpen || helpPinned) {
+          e.stopPropagation();
+          setHelpOpen(false);
+          setHelpPinned(false);
+          helpBtnRef.current?.focus();
+          return;
+        }
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [helpOpen, helpPinned, onClose]);
+
+  const isHelpVisible = helpOpen || helpPinned;
 
   const updateProvider = (id: string, patch: Partial<ProviderEndpointConfig>) => {
     setDraft((prev) => ({
@@ -76,7 +128,7 @@ export const StudioConsoleModal: React.FC<Props> = ({
       const res = await api.switchProvider(providerId, target?.defaultModel);
       setDraft(res.runtimeConfig);
       onConfigUpdated(res.runtimeConfig);
-      onNotify(`已切换全部岗位至「${target?.name || providerId}」`);
+      onNotify(`已切换模型接入至「${target?.name || providerId}」`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '切换失败');
     } finally {
@@ -90,7 +142,7 @@ export const StudioConsoleModal: React.FC<Props> = ({
       const res = await api.updateRuntimeConfig(draft);
       setDraft(res.runtimeConfig);
       onConfigUpdated(res.runtimeConfig);
-      onNotify('毛坯房引擎配置已热生效');
+      onNotify(mode === 'models' ? '模型接入配置已保存并生效' : '引擎高级配置已热生效');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '保存失败');
     } finally {
@@ -129,46 +181,153 @@ export const StudioConsoleModal: React.FC<Props> = ({
       : 0;
 
   return (
-    <div className="backdrop" onClick={onClose}>
-      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+    <div
+      className="backdrop"
+      onClick={() => {
+        if (helpPinned) {
+          setHelpPinned(false);
+          setHelpOpen(false);
+          return;
+        }
+        onClose();
+      }}
+    >
+      <div
+        className="modal-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label={mode === 'models' ? '模型接入设置' : '引擎高级设置'}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (helpPinned && helpWrapRef.current && !helpWrapRef.current.contains(e.target as Node)) {
+            setHelpPinned(false);
+            setHelpOpen(false);
+          }
+        }}
+      >
         <div className="panel-head">
-          <div>
-            <h3 className="panel-title">毛坯房引擎控制台</h3>
-            <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
-              Novel Harness v3.0 · DeepSeek 原生 SSE 流式与前缀缓存
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div>
+              <h3 className="panel-title">
+                {mode === 'models' ? '模型接入' : '引擎高级设置'}
+              </h3>
+              <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
+                {mode === 'models'
+                  ? '保持极简配置，支持 DeepSeek、OpenAI、Google Gemini 及兼容端点'
+                  : '仅高级模式可见 · Profile 路由、预拍控制与内核插件遥测'}
+              </div>
             </div>
+
+            {mode === 'models' && (
+              <div
+                ref={helpWrapRef}
+                className="help-tip-wrap"
+                onMouseEnter={() => setHelpOpen(true)}
+                onMouseLeave={() => {
+                  if (!helpPinned) setHelpOpen(false);
+                }}
+                onFocus={() => setHelpOpen(true)}
+                onBlur={(e) => {
+                  if (!helpWrapRef.current?.contains(e.relatedTarget as Node)) {
+                    setHelpOpen(false);
+                    setHelpPinned(false);
+                  }
+                }}
+              >
+                <button
+                  ref={helpBtnRef}
+                  type="button"
+                  className={`help-tip-btn ${isHelpVisible ? 'active' : ''}`}
+                  aria-label="查看 DeepSeek、OpenAI、Google Gemini 填写示例"
+                  aria-expanded={isHelpVisible}
+                  aria-controls="three-giants-examples"
+                  onClick={() => {
+                    const next = !helpPinned;
+                    setHelpPinned(next);
+                    setHelpOpen(next);
+                  }}
+                >
+                  <HelpCircle size={15} />
+                  <span>填写示例</span>
+                </button>
+
+                {isHelpVisible && (
+                  <div
+                    id="three-giants-examples"
+                    role="region"
+                    aria-label="御三家接口填写示例"
+                    className="help-tip-popover"
+                  >
+                    <div className="help-tip-head">
+                      <span>御三家填写示例（OpenAI 兼容格式）</span>
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        style={{ padding: '2px 6px' }}
+                        aria-label="关闭填写示例"
+                        onClick={() => {
+                          setHelpOpen(false);
+                          setHelpPinned(false);
+                          helpBtnRef.current?.focus();
+                        }}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                    <div className="help-tip-list">
+                      {THREE_GIANTS_EXAMPLES.map((ex) => (
+                        <div key={ex.vendor} className="help-tip-card">
+                          <div className="help-tip-vendor">{ex.vendor}</div>
+                          <div className="help-tip-row">
+                            <span>Base URL：</span>
+                            <code>{ex.baseUrl}</code>
+                          </div>
+                          <div className="help-tip-row">
+                            <span>默认模型：</span>
+                            <code>{ex.model}</code>
+                          </div>
+                          <div className="help-tip-row">
+                            <span>API Key：</span>
+                            <span>{ex.keyFormat}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="help-tip-foot">
+                      提示：密钥仅存于本机数据库且界面自动脱敏；按 Esc 可关闭此提示。
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
-          <button type="button" className="ghost-btn" onClick={onClose} aria-label="关闭控制台">
+
+          <button type="button" className="ghost-btn" onClick={onClose} aria-label="关闭窗口">
             <X size={16} />
           </button>
         </div>
 
-        <div className="panel-tabs">
-          <button
-            type="button"
-            className={`panel-tab ${tab === 'engines' ? 'active' : ''}`}
-            onClick={() => setTab('engines')}
-          >
-            模型接入
-          </button>
-          <button
-            type="button"
-            className={`panel-tab ${tab === 'profile' ? 'active' : ''}`}
-            onClick={() => setTab('profile')}
-          >
-            Profile 与路由
-          </button>
-          <button
-            type="button"
-            className={`panel-tab ${tab === 'telemetry' ? 'active' : ''}`}
-            onClick={() => setTab('telemetry')}
-          >
-            遥测与插件 ({plugins.length})
-          </button>
-        </div>
+        {mode === 'advanced' && (
+          <div className="panel-tabs">
+            <button
+              type="button"
+              className={`panel-tab ${tab === 'profile' ? 'active' : ''}`}
+              onClick={() => setTab('profile')}
+            >
+              Profile 与路由
+            </button>
+            <button
+              type="button"
+              className={`panel-tab ${tab === 'telemetry' ? 'active' : ''}`}
+              onClick={() => setTab('telemetry')}
+            >
+              遥测与插件 ({plugins.length})
+            </button>
+          </div>
+        )}
 
         <div className="panel-body">
-          {tab === 'engines' && (
+          {mode === 'models' && (
             <div>
               {draft.providers
                 .filter((p) => p.id !== 'agent_bridge')
@@ -247,6 +406,7 @@ export const StudioConsoleModal: React.FC<Props> = ({
                             <input
                               className="field-input"
                               type="password"
+                              autoComplete="off"
                               placeholder="sk-..."
                               value={provider.apiKey || ''}
                               onChange={(e) =>
@@ -274,7 +434,7 @@ export const StudioConsoleModal: React.FC<Props> = ({
             </div>
           )}
 
-          {tab === 'profile' && (
+          {mode === 'advanced' && tab === 'profile' && (
             <div>
               <label className="field-label">执行 Profile</label>
               {PROFILES.map((prof) => {
@@ -313,6 +473,8 @@ export const StudioConsoleModal: React.FC<Props> = ({
                 </div>
                 <button
                   type="button"
+                  role="switch"
+                  aria-checked={draft.lookAheadEnabled}
                   className={`switch-pill ${draft.lookAheadEnabled ? 'on' : ''}`}
                   onClick={() =>
                     setDraft((prev) => ({ ...prev, lookAheadEnabled: !prev.lookAheadEnabled }))
@@ -402,7 +564,7 @@ export const StudioConsoleModal: React.FC<Props> = ({
             </div>
           )}
 
-          {tab === 'telemetry' && (
+          {mode === 'advanced' && tab === 'telemetry' && (
             <div>
               {activeDetail && chapters.length > 0 && (
                 <div className="codex-item" style={{ marginBottom: 16 }}>

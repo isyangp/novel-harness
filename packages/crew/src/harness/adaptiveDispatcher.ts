@@ -31,8 +31,9 @@ const MOVEMENT_KEYWORDS = /突破|战|死|杀|伤|逃|揭|变|劫|危机|追杀|
 export function evaluateDispatchTriggers(params: {
   workspace: StoryWorkspaceSnapshot;
   compactionTriggered: boolean;
+  volumeTransitionTriggered?: boolean;
 }): DispatchEvaluation {
-  const { workspace, compactionTriggered } = params;
+  const { workspace, compactionTriggered, volumeTransitionTriggered } = params;
   const reasons: DispatchEvaluation['reasons'] = [];
 
   // Condition A: Active reader gravity note waiting to be gently woven
@@ -41,8 +42,12 @@ export function evaluateDispatchTriggers(params: {
     reasons.push('reader_note');
   }
 
-  // Condition B: Just completed a Codex-style volume compaction (natural arc wind-shift moment)
-  if (compactionTriggered) {
+  // Condition B: Genuine model-judged volume transition (compatible with legacy callers passing compactionTriggered)
+  const isVolumeTransition =
+    typeof volumeTransitionTriggered === 'boolean'
+      ? volumeTransitionTriggered
+      : compactionTriggered;
+  if (isVolumeTransition) {
     reasons.push('volume_transition');
   }
 
@@ -63,7 +68,8 @@ export function evaluateDispatchTriggers(params: {
 
 /**
  * Ultra-restrained Adaptive Dispatcher (`after-chapter` cold path).
- * - Deterministic gate skips ~90% of normal chapters (0 LLM calls, clears stale whisper).
+ * - Deterministic gate skips ~90% of normal chapters (0 LLM calls, clears stale auto whisper).
+ * - Respects manual-edit precedence: author-edited `whisperMd` is never silently erased or clobbered.
  * - When triggered, writes ONLY 2~4 short natural lines into `04_whisper.md`,
  *   strictly honoring core character/story integrity (gentle gravity over 1~3 chapters, never hard-swerving).
  */
@@ -76,18 +82,48 @@ export class AdaptiveDispatcherService extends Service {
     bookTitle: string;
     workspace: StoryWorkspaceSnapshot;
     compactionTriggered: boolean;
+    volumeTransitionTriggered?: boolean;
     signal?: AbortSignal;
   }): Promise<AdaptiveDispatchResult> {
-    const { bookTitle, workspace, compactionTriggered, signal } = params;
+    const {
+      bookTitle,
+      workspace,
+      compactionTriggered,
+      volumeTransitionTriggered,
+      signal,
+    } = params;
     const nextWorkspace = structuredClone(workspace);
     const evalResult = evaluateDispatchTriggers({
       workspace: nextWorkspace,
       compactionTriggered,
+      volumeTransitionTriggered,
     });
 
+    const manualWhisper =
+      nextWorkspace.manualEditedFields?.includes('whisperMd') &&
+      nextWorkspace.whisperMd.trim().length > 0
+        ? nextWorkspace.whisperMd.trim()
+        : '';
+
     if (!evalResult.shouldTrigger) {
-      // Clear stale whisper when all reader notes are woven and no transition is pending
-      nextWorkspace.whisperMd = '';
+      // Manual-edit precedence: preserve hand-written whisper; only clear stale auto-generated whisper.
+      if (!manualWhisper) {
+        nextWorkspace.whisperMd = '';
+      }
+      return {
+        triggered: false,
+        reasons: [],
+        workspace: nextWorkspace,
+        telemetrySteps: [],
+      };
+    }
+
+    // If the author wrote a manual whisper and the only trigger is heuristic pacing_flat, honor manual whisper!
+    if (
+      manualWhisper &&
+      evalResult.reasons.length === 1 &&
+      evalResult.reasons[0] === 'pacing_flat'
+    ) {
       return {
         triggered: false,
         reasons: [],
@@ -153,13 +189,20 @@ ${nextWorkspace.volumeMilestonesMd ? `卷志里程碑：\n${nextWorkspace.volume
       standInOutputHint: 120,
     });
 
-    nextWorkspace.whisperMd = res.usedStandIn
+    const generatedWhisper = res.usedStandIn
       ? standInWhisper
       : res.text
           .replace(/^```[a-z]*\s*/i, '')
           .replace(/\s*```$/i, '')
           .trim()
           .slice(0, 260);
+
+    // Preserve author's manual whisper at the top if present instead of clobbering it
+    nextWorkspace.whisperMd = manualWhisper
+      ? manualWhisper.includes(generatedWhisper)
+        ? manualWhisper
+        : `${manualWhisper}\n${generatedWhisper}`
+      : generatedWhisper;
 
     return {
       triggered: true,

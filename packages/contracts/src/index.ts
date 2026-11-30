@@ -101,6 +101,8 @@ export interface ReaderPrelude {
   evocativeQuote: string;
   moodWhisper: string;
   optionalTweaks: DnaTweakOption[];
+  /** 前台可克制展示的参考来源摘要（不含后台提示词或机密档案） */
+  referenceSources?: ReferenceSourceAttribution[];
 }
 
 export type StoryPacingProfile =
@@ -340,22 +342,55 @@ export type CodexCategory =
   | 'location_faction'
   | 'thread_anchor';
 
+export interface VerifiedQuoteAnchor {
+  chapterNumber: number;
+  chapterId?: string;
+  quote: string;
+  note?: string;
+  matchMode?: 'exact' | 'normalized';
+}
+
+export interface ArchivedVolumeRecord {
+  id: string;
+  fromChapter: number;
+  toChapter: number;
+  volumeTitle?: string;
+  milestone: string;
+  transitionReason?: string;
+  summaries: RecentChapterSummary[];
+  archivedAt: string;
+}
+
 export interface CodexEntry {
   id: string;
   category: CodexCategory;
   title: string;
   aliases: string[];
   summary: string;
+  /** 充实记忆详情（关系、伤势/持有物、承诺与阶段状态；缺省兼容旧书） */
+  detail?: string;
+  /** 经正文核对的关键原话（带章节号） */
+  keyQuotes?: VerifiedQuoteAnchor[];
   alwaysActive?: boolean;
   status: 'active' | 'resolved' | 'deceased' | 'archived';
   introducedChapter: number;
   lastMentionedChapter: number;
+  /** 可恢复归档元数据 */
+  archivedAtChapter?: number;
+  archivedReason?: string;
+  /** 人工编辑优先标记：后台冷路径不得覆写或自动归档 */
+  manuallyEdited?: boolean;
+  manualUpdatedAt?: string;
 }
 
 export interface RecentChapterSummary {
   chapterNumber: number;
   title: string;
   summary: string;
+  /** 经正文核对的本章关键原话（带章节号） */
+  keyQuotes?: VerifiedQuoteAnchor[];
+  /** 人工编辑优先标记 */
+  manuallyEdited?: boolean;
 }
 
 export interface PendingReaderNote {
@@ -366,44 +401,197 @@ export interface PendingReaderNote {
   status: 'active' | 'woven';
 }
 
+export interface ReferenceSourceAttribution {
+  sourceType:
+    | 'verified_public_meta'
+    | 'model_high_confidence'
+    | 'unverified'
+    | 'user_supplied'
+    | 'public_domain'
+    | 'licensed'
+    | 'original_calibration';
+  label: string;
+  attribution?: string;
+  sourceUrl?: string;
+  verified?: boolean;
+}
+
+export type ReferenceBundleItemKind =
+  | 'user_excerpt'
+  | 'licensed_excerpt'
+  | 'public_domain_excerpt'
+  | 'catalog_meta'
+  | 'original_calibration'
+  | (string & {});
+
+export interface ReferenceBundleItem {
+  kind: ReferenceBundleItemKind;
+  title: string;
+  text: string;
+  source?: string;
+}
+
+export interface ReferenceBundle {
+  /** 唯一来源表示：合规可溯源参考条目（按 kind 严格区分书目消歧 catalog_meta、真实选段与可选原创试音） */
+  items: ReferenceBundleItem[];
+  seed?: string;
+  notes?: string[];
+  builtAt?: string;
+}
+
+export interface WhisperArchiveEntry {
+  id: string;
+  content: string;
+  chapterNumber?: number;
+  status: 'completed';
+  completedAt: string;
+}
+
+export type WorkspaceManualEditableField =
+  | 'soulMd'
+  | 'creativeBrief'
+  | 'volumeMilestonesMd'
+  | 'whisperMd';
+
+export interface PendingScribeBackfillItem {
+  chapterId: string;
+  chapterNumber: number;
+  title: string;
+  errorCategory?: string;
+  errorMessage: string;
+  failedAt: string;
+}
+
+export interface ChapterScribeState {
+  status: 'completed' | 'failed_retryable';
+  attempts: number;
+  errorCategory?: string;
+  errorMessage?: string;
+  updatedAt: string;
+}
+
 export interface StoryWorkspaceSnapshot {
   version: 3;
   soulMd: string;
+  /** 专业创作简报：由采风结果转译出的明确要求、偏好优先级、弱推断与可发挥余地 */
+  creativeBrief?: string;
+  /** 强来源隔离的合规参考包（由 ./referenceBundle 构建并在采风与开书间透传） */
+  referenceBundle?: ReferenceBundle;
   codex: CodexEntry[];
   volumeMilestonesMd: string;
   recentSummaries: RecentChapterSummary[];
+  /** 可恢复的卷志归档（保留完整折叠前摘要与原话） */
+  archivedVolumes?: ArchivedVolumeRecord[];
+  /** 模型判定卷转换后的近章窗口大小：常规为 2 章，卷转换后紧邻新章收窄为 1 章 */
+  recentProseWindowChapters?: 1 | 2;
+  /** 最近一次触发卷转换的章节号 */
+  lastVolumeTransitionChapter?: number;
+  /** 人工编辑过的顶层字段（后台冷路径不得静默覆写） */
+  manualEditedFields?: WorkspaceManualEditableField[];
+  /** 冷路径记账失败待重试记录（仅记录真实失败，绝不以假模板冒充成功） */
+  pendingScribeBackfill?: PendingScribeBackfillItem[];
   whisperMd: string;
+  /** 已标记完成的幕后耳语历史（不删除，最新优先展示并支持超 3 条折叠） */
+  whisperArchive?: WhisperArchiveEntry[];
   pendingReaderNotes: PendingReaderNote[];
 }
+
+export type IntakeQuestionKind = 'single' | 'multi' | 'rank' | 'text';
 
 export interface EmpathySliceOption {
   id: string;
   excerpt: string;
   caption?: string;
+  /** 可选简短标题（用于多选 / 排序 / 歧义澄清选项） */
+  label?: string;
+}
+
+export interface IntakeQuestion {
+  id: string;
+  kind: IntakeQuestionKind;
+  prompt: string;
+  helperText?: string;
+  /** 下游映射维度（如：作品消歧 / 冲突烈度 / 叙事节奏 / 情绪落点 / 成长正反馈） */
+  targetDimension?: string;
+  /** 是否为题材或作品歧义的诚实追问题 */
+  isDisambiguation?: boolean;
+  /** 单选/多选/排序是否附带一句可选自由补充 */
+  allowCustomNote?: boolean;
+  /** 多选最多可选数量 */
+  maxSelections?: number;
+  /** 文本题占位引导 */
+  placeholder?: string;
+  /** single / multi / rank 选项；text 可为空数组 */
+  options: EmpathySliceOption[];
 }
 
 export interface EmpathyPromptStep {
   stepIndex: number;
+  /** 兼容旧版：单题主标题或本屏合集引导语 */
   gentleQuestion: string;
+  /** 兼容旧版：首题选项镜像 */
   options: EmpathySliceOption[];
   allowSkipLabel: string;
+  /** 正式流程题型：单题时为对应题型，多题合并屏时为 'group' */
+  questionKind?: IntakeQuestionKind | 'group';
+  /** 正式流程主字段：本屏 1~3 道可合并独立题（单选 / 多选 / 排序 / 文本） */
+  questions?: IntakeQuestion[];
+  /** 本轮极克制的认知定位或诚实歧义说明（绝不做懂哥评价） */
+  recognitionNote?: string;
+  /** 内部可观测：本轮为何追问或收束 */
+  rationale?: string;
+}
+
+export interface IntakeQuestionAnswer {
+  questionId: string;
+  kind: IntakeQuestionKind;
+  selectedOptionId?: string;
+  selectedOptionIds?: string[];
+  rankedOptionIds?: string[];
+  textValue?: string;
+  freeWhisper?: string;
+  skipped?: boolean;
 }
 
 export interface EmpathyIntakeChoice {
   stepIndex: number;
   optionId?: string;
+  selectedOptionIds?: string[];
+  rankedOptionIds?: string[];
+  textValue?: string;
   skipped?: boolean;
   freeWhisper?: string;
+  /** 本屏包含多道可合并独立题时的逐题结构化回答 */
+  answers?: IntakeQuestionAnswer[];
 }
 
 export interface EmpathyIntakeSession {
   id: string;
   sourceQuery: string;
+  /** 用户自贴参考文本（可选，起始输入或采风途中可补充） */
+  userExcerpt?: string;
+  /** 由 buildReferenceBundle(seed, userExcerpt) 构建的合规参考包 */
+  referenceBundle?: ReferenceBundle;
+  /** 规范化参考来源列表（便于采风页 / 扉页克制展示出处） */
+  referenceSources?: ReferenceSourceAttribution[];
   steps: EmpathyPromptStep[];
   selectedChoices: EmpathyIntakeChoice[];
+  /** 正式多轮自适应流程默认启用；兼容旧版一次多步静态模式 */
+  flowMode?: 'formal' | 'legacy';
+  /** 模型是否判断已足够收束、可直接开书 */
+  readyToCommit?: boolean;
+  /** 收束说明 */
+  stopReason?: string;
+  /** 当前已进行轮次与交互预算护栏上限 */
+  roundCount?: number;
+  maxRounds?: number;
+  /** 是否检测到待澄清的题材/作品歧义 */
+  hasAmbiguity?: boolean;
+  ambiguityNote?: string;
   prelude?: {
     bookTitle: string;
     epigraph: string;
+    referenceSources?: ReferenceSourceAttribution[];
   };
   createdAt: string;
 }
@@ -412,6 +600,7 @@ export type ContextSlot =
   | 'soul_prefix'
   | 'timeline_memory'
   | 'codex_active'
+  | 'reference_pack'
   | 'recent_prose'
   | 'whisper_tail';
 
@@ -614,6 +803,13 @@ export interface ChapterNode {
   compactionTriggered?: boolean;
   dispatcherTriggered?: boolean;
   streamed?: boolean;
+  /** v3 续写策略与窗口校验元数据（缺失兼容 legacy_tail；Reader 视图剥离） */
+  recentProseMode?: 'legacy_tail' | 'recent_full';
+  recentProseWindowChapters?: 1 | 2;
+  /** 本章冷路径是否由模型判定发生卷转换（Reader 视图剥离） */
+  volumeTransitionTriggered?: boolean;
+  /** 冷路径记账状态：失败时标记可重试/可恢复，绝不以假模板冒充成功（Reader 视图剥离） */
+  scribeState?: ChapterScribeState;
   createdAt: string;
 }
 
@@ -623,6 +819,16 @@ export interface StoryProject {
   logline: string;
   /** v3.0 扉页极简留白引语（零懂哥评语） */
   epigraph?: string;
+  /** 用户 Give Anything 原始输入（用于书架溯源） */
+  sourceQuery?: string;
+  /** 从用户 Give Anything（及采风附言）提炼的具体灵感关键词 */
+  inspirationKeywords?: string[];
+  /** 真实记录的创作模型名（来自章节/建书遥测，绝不推测） */
+  creatorModel?: string;
+  /** 加入「今日拾遗」的时间戳（用于书架状态标识） */
+  curatedAt?: string;
+  /** 书架列表展示用：当前分支已生成章节数（派生只读视图字段） */
+  chapterCount?: number;
   harnessVersion?: 1 | 2 | 3;
   intakeSessionId?: string;
   sourceHookId?: string;
@@ -696,6 +902,8 @@ export interface RegisteredPluginInfo {
 export interface LookAheadJobStatus {
   projectId: string;
   branchId: string;
+  /** 该预拍作业对应的父章节 ID（仅与当前分支 headChapterId 一致时才可能为 ready） */
+  afterChapterId?: string;
   targetChapterNumber: number;
   revision: number;
   status: 'idle' | 'queued' | 'producing' | 'ready' | 'invalidated' | 'error';
@@ -719,4 +927,20 @@ export interface ProjectDetailResponse {
   activeSnapshot: WorldSnapshot;
   lookAhead: LookAheadJobStatus;
   recentEvents: CanonEvent[];
+}
+
+export interface CuratedPickItem {
+  id: string;
+  kind: 'preset' | 'project';
+  title: string;
+  kicker: string;
+  line: string;
+  /** preset 类型触发 Give Anything 灵感输入 */
+  query?: string;
+  /** project 类型指向私享书架项目 */
+  projectId?: string;
+  inspirationKeywords?: string[];
+  creatorModel?: string;
+  chapterCount?: number;
+  addedAt: string;
 }

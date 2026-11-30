@@ -7,6 +7,7 @@ import type {
   CanonEventType,
   ChapterNode,
   CharacterState,
+  CuratedPickItem,
   DirectorDirective,
   FutureBeat,
   HarnessRuntimeConfig,
@@ -143,6 +144,32 @@ export class CanonStore {
       .run('harness_runtime_config', JSON.stringify(config), now);
   }
 
+  // ---------- Curated Picks ("今日拾遗" Persistence, Zero-DDL) ----------
+
+  getCuratedPicks(): CuratedPickItem[] | null {
+    const row = this.db
+      .prepare('SELECT value_json FROM runtime_config WHERE key = ?')
+      .get('study_curated_picks') as { value_json: string } | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value_json);
+      return Array.isArray(parsed) ? (parsed as CuratedPickItem[]) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  saveCuratedPicks(picks: CuratedPickItem[]): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO runtime_config (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run('study_curated_picks', JSON.stringify(picks), now);
+  }
+
   // ---------- Projects ----------
 
   createProject(
@@ -212,6 +239,55 @@ export class CanonStore {
     this.db.prepare('DELETE FROM preproduced_chapters WHERE project_id = ?').run(projectId);
     this.db.prepare('DELETE FROM canon_events WHERE project_id = ?').run(projectId);
     this.db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
+    const curated = this.getCuratedPicks();
+    if (curated && curated.some((item) => item.projectId === projectId)) {
+      this.saveCuratedPicks(curated.filter((item) => item.projectId !== projectId));
+    }
+  }
+
+  /**
+   * Read-only extraction of the actual model name recorded in generated chapters
+   * (prioritizing `prose_renderer` / `screenwriter`). Never guesses from global config.
+   */
+  getProjectRealCreatorModel(projectId: string, activeBranchId?: string): string | undefined {
+    const extractFromChapters = (chapters: ChapterNode[]): string | undefined => {
+      for (let i = chapters.length - 1; i >= 0; i -= 1) {
+        const steps = chapters[i]?.telemetry?.steps ?? [];
+        const writerStep =
+          steps.find((s) => s.role === 'prose_renderer' && s.model?.trim()) ??
+          steps.find((s) => s.role === 'screenwriter' && s.model?.trim()) ??
+          steps.find((s) => s.model?.trim());
+        if (writerStep?.model?.trim()) {
+          return writerStep.model.trim();
+        }
+      }
+      return undefined;
+    };
+
+    if (activeBranchId) {
+      const lineage = this.getChapterLineage(activeBranchId);
+      const fromLineage = extractFromChapters(lineage);
+      if (fromLineage) return fromLineage;
+    }
+
+    const rows = this.db
+      .prepare(
+        'SELECT data_json FROM chapters WHERE project_id = ? ORDER BY chapter_number DESC, created_at DESC LIMIT 8',
+      )
+      .all(projectId) as Array<{ data_json: string }>;
+    if (rows.length === 0) return undefined;
+    const chapters = rows.map((r) => JSON.parse(r.data_json) as ChapterNode).reverse();
+    return extractFromChapters(chapters);
+  }
+
+  getProjectChapterCount(projectId: string, activeBranchId?: string): number {
+    if (activeBranchId) {
+      return this.getChapterLineage(activeBranchId).length;
+    }
+    const row = this.db
+      .prepare('SELECT COUNT(*) as cnt FROM chapters WHERE project_id = ?')
+      .get(projectId) as { cnt: number } | undefined;
+    return row ? Number(row.cnt) : 0;
   }
 
   listProjects(): StoryProject[] {

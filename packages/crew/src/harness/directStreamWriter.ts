@@ -7,7 +7,13 @@ import type {
 import type { ModelStreamCallbacks } from '@novel-harness/kernel';
 import '@novel-harness/kernel';
 import { parseChapterMarkdown } from '../utils/llmJson.js';
-import type { ContextAssemblerService } from './contextAssembler.js';
+import {
+  getActiveRecentProseMode,
+  getTargetRecentProseWindow,
+  type ContextAssemblerService,
+  type RecentChapterInput,
+  type RecentProseMode,
+} from './contextAssembler.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -21,6 +27,8 @@ export interface DirectStreamChapterResult {
   content: string;
   activatedCodexIds: string[];
   activatedCodexTitles: string[];
+  recentProseMode: RecentProseMode;
+  recentProseWindowChapters: 1 | 2;
   telemetry: StepTelemetry;
 }
 
@@ -30,7 +38,7 @@ function buildStandInStreamChapter(params: {
   nextChapterNumber: number;
   recentProseTail: string;
 }): { title: string; content: string } {
-  const { project, workspace, nextChapterNumber } = params;
+  const { workspace, nextChapterNumber } = params;
   const lead =
     workspace.codex.find((c) => c.category === 'character' && c.alwaysActive) ??
     workspace.codex[0];
@@ -91,16 +99,29 @@ export class DirectStreamWriterService extends Service {
     workspace: StoryWorkspaceSnapshot;
     nextChapterNumber: number;
     recentProseTail: string;
+    recentChapters?: RecentChapterInput[];
     callbacks?: ModelStreamCallbacks;
     signal?: AbortSignal;
   }): Promise<DirectStreamChapterResult> {
-    const { project, workspace, nextChapterNumber, recentProseTail, callbacks, signal } = params;
+    const {
+      project,
+      workspace,
+      nextChapterNumber,
+      recentProseTail,
+      recentChapters,
+      callbacks,
+      signal,
+    } = params;
+
+    const recentProseMode = getActiveRecentProseMode();
+    const recentProseWindowChapters = getTargetRecentProseWindow(workspace);
 
     const assembled = this.ctx.contextAssembler.assemble({
       bookTitle: project.title,
       nextChapterNumber,
       workspace,
       recentProseTail,
+      recentChapters,
     });
 
     const fallback = buildStandInStreamChapter({
@@ -139,6 +160,8 @@ export class DirectStreamWriterService extends Service {
         content: fallback.content,
         activatedCodexIds: assembled.activatedCodexIds,
         activatedCodexTitles: assembled.activatedCodexTitles,
+        recentProseMode,
+        recentProseWindowChapters,
         telemetry: res.telemetry,
       };
     }
@@ -160,6 +183,8 @@ export class DirectStreamWriterService extends Service {
       content: parsed.content,
       activatedCodexIds: assembled.activatedCodexIds,
       activatedCodexTitles: assembled.activatedCodexTitles,
+      recentProseMode,
+      recentProseWindowChapters,
       telemetry: res.telemetry,
     };
   }

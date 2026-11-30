@@ -13,10 +13,13 @@ import {
   invokeOpenAICompat,
   invokeOpenAICompatStream,
   PrefixCacheTracker,
+  ProviderRequestError,
+  redactSecrets,
   type CustomModelInvoker,
   type ModelInvocationRequest,
   type ModelInvocationResult,
   type ModelStreamCallbacks,
+  type ProviderRuntimeOptions,
   type ProviderTestResult,
 } from './providers.js';
 
@@ -31,6 +34,7 @@ export class ModelRouterService extends Service {
   private readonly cacheTracker = new PrefixCacheTracker();
   private readonly store?: CanonStore;
   private customInvoker: CustomModelInvoker | null = null;
+  private providerRuntimeOptions?: ProviderRuntimeOptions;
 
   constructor(ctx: Context, store?: CanonStore) {
     super(ctx, 'modelRouter');
@@ -46,6 +50,13 @@ export class ModelRouterService extends Service {
    */
   setCustomInvoker(invoker: CustomModelInvoker | null): void {
     this.customInvoker = invoker;
+  }
+
+  /**
+   * Overrides timeout/backoff runtime options for OpenAI-compatible HTTP calls (primarily for deterministic tests).
+   */
+  setProviderRuntimeOptions(options?: ProviderRuntimeOptions): void {
+    this.providerRuntimeOptions = options;
   }
 
   private mergeWithDefaults(saved: HarnessRuntimeConfig): HarnessRuntimeConfig {
@@ -72,8 +83,13 @@ export class ModelRouterService extends Service {
   getSanitizedConfig(): HarnessRuntimeConfig {
     const copy = structuredClone(this.config);
     for (const p of copy.providers) {
-      if (p.apiKey && p.apiKey.length > 8) {
-        p.apiKey = `${p.apiKey.slice(0, 4)}••••${p.apiKey.slice(-4)}`;
+      if (p.apiKey) {
+        const trimmed = p.apiKey.trim();
+        if (trimmed.length > 8) {
+          p.apiKey = `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
+        } else if (trimmed.length > 0) {
+          p.apiKey = '••••••••';
+        }
       }
     }
     return copy;
@@ -154,13 +170,48 @@ export class ModelRouterService extends Service {
     enablePrefixCache: boolean;
   } {
     const route = this.config.roleRoutes[role];
-    const provider =
-      this.config.providers.find((p) => p.id === route?.providerId) ??
-      this.config.providers.find((p) => p.type === 'standin')!;
+    const requestedProviderId = route?.providerId?.trim();
+    const configured = requestedProviderId
+      ? this.config.providers.find((p) => p.id === requestedProviderId)
+      : undefined;
+
+    if (!configured) {
+      // Only allow standin fallback when explicitly running in standin mode with default standin route
+      if (
+        this.config.activeMode === 'standin' &&
+        (!requestedProviderId || requestedProviderId === 'standin')
+      ) {
+        const standin = this.config.providers.find((p) => p.type === 'standin');
+        if (standin && standin.enabled !== false) {
+          return {
+            providerType: standin.type,
+            providerId: standin.id,
+            model: route?.model || standin.defaultModel,
+            temperature: route?.temperature ?? 0.7,
+            enablePrefixCache: route?.enablePrefixCache ?? true,
+          };
+        }
+      }
+
+      throw new ProviderRequestError({
+        category: 'config',
+        retryable: false,
+        message: `未找到角色 "${role}" 对应的模型后端 "${requestedProviderId || '(未配置)'}"，禁止静默降级为替身模板`,
+      });
+    }
+
+    if (configured.enabled === false) {
+      throw new ProviderRequestError({
+        category: 'config',
+        retryable: false,
+        message: `角色 "${role}" 对应的模型后端 "${configured.id}" 已被禁用，禁止静默降级为替身模板`,
+      });
+    }
+
     return {
-      providerType: provider.type,
-      providerId: provider.id,
-      model: route?.model || provider.defaultModel,
+      providerType: configured.type,
+      providerId: configured.id,
+      model: route?.model || configured.defaultModel,
       temperature: route?.temperature ?? 0.7,
       enablePrefixCache: route?.enablePrefixCache ?? true,
     };
@@ -188,10 +239,11 @@ export class ModelRouterService extends Service {
     };
 
     if (!provider) {
-      if (this.config.activeMode === 'standin') {
-        return buildStandInResult(fullReq, route.model, this.cacheTracker, req.standInOutputHint);
-      }
-      throw new Error(`未找到角色 "${req.role}" 对应的模型后端 "${route.providerId}"，禁止静默降级为替身模板`);
+      throw new ProviderRequestError({
+        category: 'config',
+        retryable: false,
+        message: `未找到角色 "${req.role}" 对应的模型后端 "${route.providerId}"，禁止静默降级为替身模板`,
+      });
     }
 
     if (provider.type === 'standin') {
@@ -208,7 +260,13 @@ export class ModelRouterService extends Service {
     }
 
     if (provider.type === 'openai_compat') {
-      return invokeOpenAICompat(provider, route.model, fullReq, this.cacheTracker);
+      return invokeOpenAICompat(
+        provider,
+        route.model,
+        fullReq,
+        this.cacheTracker,
+        this.providerRuntimeOptions,
+      );
     }
 
     if (provider.type === 'dsh_sdk') {
@@ -245,10 +303,11 @@ export class ModelRouterService extends Service {
     };
 
     if (!provider) {
-      if (this.config.activeMode === 'standin') {
-        return buildStandInResult(fullReq, route.model, this.cacheTracker, req.standInOutputHint);
-      }
-      throw new Error(`未找到角色 "${req.role}" 对应的模型后端 "${route.providerId}"，禁止静默降级为替身模板`);
+      throw new ProviderRequestError({
+        category: 'config',
+        retryable: false,
+        message: `未找到角色 "${req.role}" 对应的模型后端 "${route.providerId}"，禁止静默降级为替身模板`,
+      });
     }
 
     if (provider.type === 'standin') {
@@ -256,7 +315,14 @@ export class ModelRouterService extends Service {
     }
 
     if (provider.type === 'openai_compat') {
-      return invokeOpenAICompatStream(provider, route.model, fullReq, this.cacheTracker, callbacks);
+      return invokeOpenAICompatStream(
+        provider,
+        route.model,
+        fullReq,
+        this.cacheTracker,
+        callbacks,
+        this.providerRuntimeOptions,
+      );
     }
 
     if (provider.type === 'agent_bridge') {
@@ -324,6 +390,12 @@ export class ModelRouterService extends Service {
       };
     }
 
+    const probeOptions: ProviderRuntimeOptions = {
+      ...this.providerRuntimeOptions,
+      requestTimeoutMs: Math.min(this.providerRuntimeOptions?.requestTimeoutMs ?? 20_000, 20_000),
+      maxTransientRetries: 0,
+    };
+
     try {
       const result = await (provider.type === 'openai_compat'
         ? invokeOpenAICompat(
@@ -339,6 +411,7 @@ export class ModelRouterService extends Service {
               maxTokens: 256,
             },
             this.cacheTracker,
+            probeOptions,
           )
         : invokeDshSdk(
             provider,
@@ -350,7 +423,7 @@ export class ModelRouterService extends Service {
               dynamicUserPrompt: 'Reply with OK.',
               temperature: 0,
               enablePrefixCache: false,
-              maxTokens: 12,
+              maxTokens: 256,
             },
             this.cacheTracker,
           ));
@@ -360,15 +433,17 @@ export class ModelRouterService extends Service {
         providerId,
         type: provider.type,
         latencyMs: Date.now() - startedAt,
-        message: `连接成功（响应：${result.text.slice(0, 40) || 'OK'}）`,
+        message: `连接成功（响应：${redactSecrets(result.text.slice(0, 40), [provider.apiKey]) || 'OK'}）`,
       };
     } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeMsg = redactSecrets(rawMsg, [provider.apiKey]);
       return {
         ok: false,
         providerId,
         type: provider.type,
         latencyMs: Date.now() - startedAt,
-        message: err instanceof Error ? err.message : String(err),
+        message: safeMsg,
       };
     }
   }

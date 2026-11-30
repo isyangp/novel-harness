@@ -63,13 +63,16 @@ export class OffstageActorService extends Service {
     }> = [];
 
     if (ws && ws.codex.length > 0) {
-      const charEntries = ws.codex.filter(
-        (e: CodexEntry) => e.category === 'character' && e.status !== 'archived',
-      );
-      const primaryLead = charEntries.find((e) => e.alwaysActive) ?? charEntries[0];
+      const allCharEntries = ws.codex.filter((e: CodexEntry) => e.category === 'character');
+      const nonArchivedChars = allCharEntries.filter((e) => e.status !== 'archived');
+      const primaryLead =
+        nonArchivedChars.find((e) => e.alwaysActive) ??
+        nonArchivedChars[0] ??
+        allCharEntries[0];
       const lowerProse = chapter.content.toLowerCase();
 
-      const appearedOthers = charEntries
+      // Characters who actually appeared in this chapter are eligible even if previously archived!
+      const appearedOthers = allCharEntries
         .filter((e) => e.id !== primaryLead?.id)
         .filter((e) => {
           const toks = [e.title, ...e.aliases].filter((t) => t.trim().length >= 2);
@@ -80,16 +83,17 @@ export class OffstageActorService extends Service {
       const fallbackTargets =
         appearedOthers.length > 0
           ? appearedOthers
-          : charEntries.filter((e) => e.id !== primaryLead?.id).slice(0, 1);
+          : nonArchivedChars.filter((e) => e.id !== primaryLead?.id).slice(0, 1);
 
       for (const target of fallbackTargets) {
         // Physical isolation: ONLY give this character their own Codex card + public prose excerpt,
         // NEVER other characters' Codex entries or global hidden threads!
+        const detailText = target.detail?.trim() ? `；记忆细节：${target.detail.trim()}` : '';
         candidates.push({
           id: target.id,
           name: target.title,
           role: target.alwaysActive ? 'love_interest' : 'ally',
-          privateContext: `你的个人档案（仅你自己可见）：${target.title}（${target.aliases.join('、') || '无别名'}）—— ${target.summary}`,
+          privateContext: `你的个人档案（仅你自己可见）：${target.title}（${target.aliases.join('、') || '无别名'}）—— ${target.summary}${detailText}`,
         });
       }
     } else if (snapshot.characters.length > 0) {

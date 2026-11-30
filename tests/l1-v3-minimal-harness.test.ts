@@ -200,7 +200,7 @@ describe('L1 v3.0 极简毛坯房专项验收测试（Codex 按需唤醒 / 自�
     expect(chen.summary).toContain('蚀骨莲');
   });
 
-  it('3 & 4 & 5. 连写 8 章于第 6 章自动触发卷志折叠 + 第 8 章平行分叉零污染 + 默认 0 次角色心声调用，Root 显式点击才生成缓存 + 电路板物理隔离', async () => {
+  it('3 & 4 & 5. 取消第 6 章硬切，由模型在第 7 章判定换卷触发可恢复归档并收窄第 8 章为单章原文 + 第 8 章平行分叉零污染 + 默认 0 次角色心声 + 读者视图物理隔离', async () => {
     const kernel = new NovelHarnessKernel({ dbPath: ':memory:' });
     await kernel.ctx.plugin(storyCrewBundlePlugin);
     await kernel.start();
@@ -212,6 +212,7 @@ describe('L1 v3.0 极简毛坯房专项验收测试（Codex 按需唤醒 / 自�
     kernel.router.applyGlobalProvider('agent_bridge', 'v3-test-bridge');
 
     const callLog: Array<{ role: string; pluginId: string }> = [];
+    const writerPromptsByChapter = new Map<number, string>();
 
     kernel.router.setCustomInvoker(async (req) => {
       callLog.push({ role: req.role, pluginId: req.pluginId });
@@ -265,6 +266,7 @@ describe('L1 v3.0 极简毛坯房专项验收测试（Codex 按需唤醒 / 自�
       if (req.pluginId === 'harness.direct-stream-writer') {
         const chMatch = req.dynamicUserPrompt.match(/第 (\d+) 章/);
         const chNum = chMatch ? Number(chMatch[1]) : 1;
+        writerPromptsByChapter.set(chNum, req.dynamicUserPrompt);
         const body = `第${chNum}章夜色如墨，林砚与昭离穿行在青石巷口，新出场配角沈七郎提刀拦路，双方爆发激烈冲突与突破危机。`.repeat(16);
         return {
           text: `# 第${chNum}章 风起第${chNum}夜\n\n${body}`,
@@ -289,6 +291,15 @@ describe('L1 v3.0 极简毛坯房专项验收测试（Codex 按需唤醒 / 自�
             ],
             wovenReaderNoteIds: [],
             cliffhangerHook: `第${chNum}章末尾新的强敌逼近。`,
+            // Model-driven volume transition at Chapter 7 (NOT hardcoded at Chapter 6!)
+            volumeTransition:
+              chNum === 7
+                ? {
+                    shouldTransition: true,
+                    reason: '边城七夜风波彻底收束，林砚与昭离启程北上进入新舞台。',
+                    volumeTitle: '边城风起',
+                  }
+                : { shouldTransition: false },
           }),
         };
       }
@@ -338,23 +349,38 @@ describe('L1 v3.0 极简毛坯房专项验收测试（Codex 按需唤醒 / 自�
       chapters.push(ch);
     }
 
-    // Verify Chapter 6 automatically triggered Codex-style volume compaction!
+    // Verify Chapter 6 did NOT auto-compact (hardcoded 6-chapter cut is removed!)
     expect(chapters[4].compactionTriggered).toBe(false);
-    expect(chapters[5].compactionTriggered).toBe(true);
-    expect(chapters[5].worldSnapshot.workspace?.volumeMilestonesMd).toContain('【第1~4章卷志】');
-    expect(chapters[5].worldSnapshot.workspace?.recentSummaries).toHaveLength(2); // Ch 5 & Ch 6 remain!
-    // Resolved entries from Ch1-Ch2 got archived cleanly during compaction
+    expect(chapters[5].compactionTriggered).toBe(false);
+    expect(chapters[5].worldSnapshot.workspace?.recentSummaries).toHaveLength(6);
+
+    // Verify Chapter 7 model-judged volume transition triggered recoverable archival + 1-chapter narrowing!
+    expect(chapters[6].compactionTriggered).toBe(true);
+    expect(chapters[6].volumeTransitionTriggered).toBe(true);
+    expect(chapters[6].worldSnapshot.workspace?.volumeMilestonesMd).toContain('【第1~6章卷志 · 边城风起】');
+    expect(chapters[6].worldSnapshot.workspace?.recentSummaries).toHaveLength(1); // Ch 7 remains
+    expect(chapters[6].worldSnapshot.workspace?.archivedVolumes).toHaveLength(1);
+    expect(chapters[6].worldSnapshot.workspace?.archivedVolumes?.[0].summaries).toHaveLength(6);
+    expect(chapters[6].worldSnapshot.workspace?.recentProseWindowChapters).toBe(1);
+    // Resolved entries from Ch1-Ch2 got archived cleanly during volume transition
     expect(
-      chapters[5].worldSnapshot.workspace?.codex.find((e) => e.title === '配角_1号')?.status,
+      chapters[6].worldSnapshot.workspace?.codex.find((e) => e.title === '配角_1号')?.status,
     ).toBe('archived');
 
-    // Verify Chapter 8 ends with 4 recent summaries (Ch5..Ch8) + non-empty milestone
+    // Verify Chapter 8 prompt narrowed to ONLY Chapter 7 (1 chapter), then restored window back to 2!
+    const promptCh8 = writerPromptsByChapter.get(8) ?? '';
+    expect(promptCh8).toContain('<<< 第7章原文开始');
+    expect(promptCh8).not.toContain('<<< 第6章原文开始');
+    expect(chapters[7].recentProseWindowChapters).toBe(1);
+
+    // Verify Chapter 8 ends with 2 recent summaries (Ch7, Ch8), restored window = 2, + non-empty milestone
     const mainWsBeforeFork = (await kernel.ctx.storyCrew.getBranchWorkspace(projectId, mainBranchId))
       .workspace;
-    expect(mainWsBeforeFork.recentSummaries).toHaveLength(4);
+    expect(mainWsBeforeFork.recentSummaries).toHaveLength(2);
+    expect(mainWsBeforeFork.recentProseWindowChapters).toBe(2);
     expect(mainWsBeforeFork.codex.length).toBeGreaterThanOrEqual(10); // 2 initial + 8 freely added NPCs!
 
-    // Verify AdaptiveDispatcher ran ONLY on Ch6 volume transition (0 wasted calls on normal chapters 1..5, 7..8!)
+    // Verify AdaptiveDispatcher ran ONLY on Ch7 model-judged volume transition (0 wasted calls on normal chapters!)
     const dispatcherCalls = callLog.filter((c) => c.role === 'adaptive_dispatcher');
     expect(dispatcherCalls).toHaveLength(1);
 

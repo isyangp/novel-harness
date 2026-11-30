@@ -1,4 +1,8 @@
 export {
+  collectBuildFingerprintFiles,
+  computeBuildFingerprint,
+} from './buildFingerprint.js';
+export {
   ALL_CREW_ROLES,
   CREW_ROLE_LABELS,
   createDefaultHarnessConfig,
@@ -8,13 +12,23 @@ export {
 export { NovelHarnessKernel, type KernelBootOptions } from './harness.js';
 export { LookAheadQueueService, type PreproduceTaskFn } from './lookahead.js';
 export {
+  DEFAULT_PROVIDER_RUNTIME_OPTIONS,
   estimateCostCny,
   estimateTokens,
+  extractCachedPromptTokens,
+  invokeOpenAICompat,
+  invokeOpenAICompatStream,
   PrefixCacheTracker,
+  ProviderRequestError,
+  redactSecrets,
+  resolveChatCompletionsUrl,
   type CustomModelInvoker,
   type ModelInvocationRequest,
   type ModelInvocationResult,
   type ModelStreamCallbacks,
+  type OpenAIUsagePayload,
+  type ProviderErrorCategory,
+  type ProviderRuntimeOptions,
   type ProviderTestResult,
 } from './providers.js';
 export { PluginRegistryService } from './registry.js';

@@ -44,12 +44,25 @@ export function extractJsonObject(raw: string): Record<string, unknown> | null {
   }
 }
 
+export function isLengthTruncationError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const maybeCat = (err as { category?: unknown }).category;
+  if (typeof maybeCat === 'string' && maybeCat.toLowerCase() === 'truncated_length') {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /finish_reason\s*=\s*(?:length|max_tokens)|truncated_length|输出长度上限/i.test(msg);
+}
+
 /**
  * Invokes the ModelRouter expecting structured JSON output.
  * - In `standin` mode (`usedStandIn === true`): returns `standInFallback` cleanly.
  * - In real API / `agent_bridge` mode (`usedStandIn === false`): strictly parses & validates JSON,
  *   runs up to `maxRepairRetries` targeted repair retries, and throws `StructuredOutputError`
  *   if validation still fails. NEVER silently masks real model failures with fake standin templates.
+ * - Optional `lengthTruncationRetry` (for structured cold-path calls ONLY): performs at most ONE
+ *   bounded retry with increased `retryMaxTokens` and an optional compact prompt when a thinking/reasoning
+ *   model hits `finish_reason=length` (`truncated_length`) or returns mid-JSON truncated text.
  */
 export async function invokeStructuredJson<T>(params: {
   router: ModelRouterService;
@@ -66,35 +79,72 @@ export async function invokeStructuredJson<T>(params: {
   standInFallback: () => T;
   validate: (parsed: Record<string, unknown>) => { ok: true; value: T } | { ok: false; reason: string };
   maxRepairRetries?: number;
+  lengthTruncationRetry?: {
+    retryMaxTokens: number;
+    buildCompactPrompt?: (originalPrompt: string) => string;
+  };
 }): Promise<{ data: T; usedStandIn: boolean; telemetrySteps: StepTelemetry[] }> {
   const maxRepairRetries = params.maxRepairRetries ?? 2;
   const telemetrySteps: StepTelemetry[] = [];
   let lastRawText = '';
   let lastReason = '未返回有效 JSON 对象';
+  let currentMaxTokens = params.maxTokens;
+  let currentBasePrompt = params.dynamicUserPrompt;
+  let lengthRetryUsed = false;
 
   for (let attempt = 0; attempt <= maxRepairRetries; attempt++) {
     const promptForAttempt =
       attempt === 0
-        ? params.dynamicUserPrompt
-        : `${params.dynamicUserPrompt}
+        ? currentBasePrompt
+        : `${currentBasePrompt}
 
 【结构化格式修复重试 · 第 ${attempt} 次】
 你上一次的返回未能通过严格 JSON 校验，原因：${lastReason}
 请严格只输出一个合法 JSON 对象（不要任何 Markdown 代码块围栏或额外说明），必须满足以下字段要求：
 ${params.schemaHint}`;
 
-    const res = await params.router.invoke({
-      pluginId: attempt === 0 ? params.pluginId : `${params.pluginId}.repair_${attempt}`,
-      role: params.role,
-      stablePrefixPrompt: params.stablePrefixPrompt,
-      dynamicUserPrompt: promptForAttempt,
-      jsonMode: true,
-      maxTokens: params.maxTokens,
-      temperature: attempt === 0 ? params.temperature : Math.min(params.temperature ?? 0.3, 0.25),
-      enablePrefixCache: params.enablePrefixCache,
-      signal: params.signal,
-      standInOutputHint: params.standInOutputHint,
-    });
+    let res;
+    try {
+      res = await params.router.invoke({
+        pluginId:
+          attempt === 0
+            ? lengthRetryUsed
+              ? `${params.pluginId}.length_retry`
+              : params.pluginId
+            : `${params.pluginId}.repair_${attempt}`,
+        role: params.role,
+        stablePrefixPrompt: params.stablePrefixPrompt,
+        dynamicUserPrompt: promptForAttempt,
+        jsonMode: true,
+        maxTokens: currentMaxTokens,
+        temperature: attempt === 0 ? params.temperature : Math.min(params.temperature ?? 0.3, 0.25),
+        enablePrefixCache: params.enablePrefixCache,
+        signal: params.signal,
+        standInOutputHint: params.standInOutputHint,
+      });
+    } catch (err) {
+      if (
+        !params.signal?.aborted &&
+        params.lengthTruncationRetry &&
+        !lengthRetryUsed &&
+        isLengthTruncationError(err)
+      ) {
+        lengthRetryUsed = true;
+        currentMaxTokens = Math.max(
+          currentMaxTokens ?? 0,
+          params.lengthTruncationRetry.retryMaxTokens,
+        );
+        if (params.lengthTruncationRetry.buildCompactPrompt) {
+          currentBasePrompt = params.lengthTruncationRetry.buildCompactPrompt(
+            params.dynamicUserPrompt,
+          );
+        }
+        // Single bounded truncation retry (replay the structured cold-path JSON call once with higher budget)
+        attempt -= 1;
+        continue;
+      }
+      throw err;
+    }
 
     telemetrySteps.push(res.telemetry);
 
@@ -109,7 +159,22 @@ ${params.schemaHint}`;
     lastRawText = res.text;
     const parsed = extractJsonObject(res.text);
     if (!parsed) {
-      lastReason = '返回内容无法解析为合法 JSON 对象';
+      const looksTruncatedJson = res.text.trim().startsWith('{') && !res.text.trim().endsWith('}');
+      if (looksTruncatedJson && params.lengthTruncationRetry && !lengthRetryUsed) {
+        lengthRetryUsed = true;
+        currentMaxTokens = Math.max(
+          currentMaxTokens ?? 0,
+          params.lengthTruncationRetry.retryMaxTokens,
+        );
+        if (params.lengthTruncationRetry.buildCompactPrompt) {
+          currentBasePrompt = params.lengthTruncationRetry.buildCompactPrompt(
+            params.dynamicUserPrompt,
+          );
+        }
+        lastReason = '返回 JSON 疑似因输出长度截断未闭合，已提升输出预算并切换紧凑格式';
+      } else {
+        lastReason = '返回内容无法解析为合法 JSON 对象';
+      }
       continue;
     }
 
@@ -128,7 +193,7 @@ ${params.schemaHint}`;
   throw new StructuredOutputError({
     pluginId: params.pluginId,
     role: params.role,
-    attempts: maxRepairRetries + 1,
+    attempts: maxRepairRetries + 1 + (lengthRetryUsed ? 1 : 0),
     reason: lastReason,
     lastRawText: lastRawText.slice(0, 400),
   });

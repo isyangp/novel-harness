@@ -18,9 +18,22 @@ import {
   storyCrewBundlePlugin,
 } from '@novel-harness/crew';
 import {
+  computeBuildFingerprint,
   CREW_ROLE_LABELS,
   NovelHarnessKernel,
+  redactSecrets,
 } from '@novel-harness/kernel';
+export { computeBuildFingerprint };
+import {
+  addProjectsToCurated,
+  buildCuratedMap,
+  buildProjectExportTxt,
+  enrichProjectForDisplay,
+  extractInspirationKeywords,
+  extractRealModelFromSteps,
+  removeCuratedPick,
+  resolveCuratedPicks,
+} from './studyLibrary.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -99,12 +112,37 @@ export async function createNovelHarnessServer(options?: {
 }): Promise<NovelHarnessServerHandle> {
   const port = options?.port ?? Number(process.env.PORT || 3480);
   const host = options?.host ?? '127.0.0.1';
-  const dbPath = options?.dbPath ?? process.env.NOVEL_HARNESS_DB ?? DEFAULT_DB_PATH;
+  const rawDbPath = options?.dbPath ?? process.env.NOVEL_HARNESS_DB ?? DEFAULT_DB_PATH;
+  const dbPath = rawDbPath === ':memory:' ? ':memory:' : path.resolve(rawDbPath);
   const shouldListen = options?.listen ?? true;
+  const buildFingerprint = computeBuildFingerprint(ROOT_DIR);
 
   const kernel = new NovelHarnessKernel({ dbPath });
   await kernel.ctx.plugin(storyCrewBundlePlugin);
   await kernel.start();
+
+  const redactErrorMessage = (err: unknown): string => {
+    const raw = err instanceof Error ? err.message : String(err);
+    const secrets = kernel.router.getConfig().providers.map((p) => p.apiKey);
+    return redactSecrets(raw, secrets);
+  };
+  const intakeSessionQueries = new Map<string, string>();
+
+  const rememberIntakeQuery = (sessionId: string, query: string) => {
+    intakeSessionQueries.set(sessionId, query);
+    if (intakeSessionQueries.size > 200) {
+      const oldestKey = intakeSessionQueries.keys().next().value;
+      if (oldestKey) intakeSessionQueries.delete(oldestKey);
+    }
+  };
+
+  const syncProjectRealCreatorModel = (projectId: string, realModel?: string) => {
+    if (!realModel) return;
+    const stored = kernel.canon.getProject(projectId);
+    if (!stored || stored.creatorModel === realModel) return;
+    stored.creatorModel = realModel;
+    kernel.canon.updateProject(stored);
+  };
 
   const requestHandler = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const method = req.method || 'GET';
@@ -126,6 +164,11 @@ export async function createNovelHarnessServer(options?: {
       if (method === 'GET' && pathname === '/api/health') {
         sendJson(res, 200, {
           ok: true,
+          app: 'storycrew-novel-harness',
+          pid: process.pid,
+          rootDir: ROOT_DIR,
+          dbPath,
+          buildFingerprint,
           engine: 'Novel Harness (DeepSeek Harness Cordis Kernel)',
           activeMode: kernel.router.getConfig().activeMode,
           pluginsCount: kernel.registry.list().length,
@@ -140,7 +183,39 @@ export async function createNovelHarnessServer(options?: {
           roleLabels: CREW_ROLE_LABELS,
           plugins: kernel.registry.list(),
           runtimeConfig: kernel.router.getSanitizedConfig(),
+          curatedPicks: resolveCuratedPicks(kernel.canon),
         });
+        return;
+      }
+
+      // ---- Curated Picks ("今日拾遗" Persistent Shelf) ----
+      if (method === 'GET' && pathname === '/api/curated') {
+        sendJson(res, 200, {
+          picks: resolveCuratedPicks(kernel.canon),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/curated') {
+        const body = await readJsonBody<{ projectId?: string; projectIds?: string[] }>(req);
+        const ids = [
+          ...(Array.isArray(body.projectIds) ? body.projectIds : []),
+          ...(body.projectId ? [body.projectId] : []),
+        ];
+        if (ids.length === 0) {
+          sendJson(res, 400, { error: '请选择要加入今日拾遗的书卷' });
+          return;
+        }
+        const picks = addProjectsToCurated(kernel.canon, ids);
+        sendJson(res, 200, { picks });
+        return;
+      }
+
+      const curatedDeleteMatch = pathname.match(/^\/api\/curated\/([^/]+)$/);
+      if (method === 'DELETE' && curatedDeleteMatch) {
+        const pickId = decodeURIComponent(curatedDeleteMatch[1]);
+        const picks = removeCuratedPick(kernel.canon, pickId);
+        sendJson(res, 200, { picks });
         return;
       }
 
@@ -178,15 +253,47 @@ export async function createNovelHarnessServer(options?: {
         return;
       }
 
-      // ---- v3.0 Frontstage Empathy Intake (Give Anything -> 1~2 Step Projective Intake -> 01_soul.md) ----
+      // ---- v3 Formal Multi-Round Empathy Intake (/api/intake/start -> /turn -> /commit) ----
       if (method === 'POST' && pathname === '/api/intake/start') {
-        const body = await readJsonBody<{ query: string }>(req);
+        const body = await readJsonBody<{
+          query: string;
+          userExcerpt?: string;
+          flowMode?: 'formal' | 'legacy';
+          maxRounds?: number;
+        }>(req);
         if (!body.query?.trim()) {
           sendJson(res, 400, { error: '请输入你想开启故事的灵感、书名、角色或一句画面' });
           return;
         }
-        const started = await kernel.ctx.storyCrew.startEmpathyIntake(body.query.trim());
+        const trimmedQuery = body.query.trim();
+        const started = await kernel.ctx.storyCrew.startEmpathyIntake(trimmedQuery, {
+          userExcerpt: body.userExcerpt,
+          flowMode: body.flowMode,
+          maxRounds: body.maxRounds,
+        });
+        rememberIntakeQuery(started.session.id, trimmedQuery);
         sendJson(res, 200, { session: started.session });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/intake/turn') {
+        const body = await readJsonBody<{
+          sessionId: string;
+          choice?: EmpathyIntakeChoice;
+          choices?: EmpathyIntakeChoice[];
+          userExcerpt?: string;
+        }>(req);
+        if (!body.sessionId?.trim()) {
+          sendJson(res, 400, { error: '缺少有效的采风会话 ID' });
+          return;
+        }
+        const advanced = await kernel.ctx.storyCrew.advanceEmpathyIntake({
+          sessionId: body.sessionId.trim(),
+          choice: body.choice,
+          choices: body.choices,
+          userExcerpt: body.userExcerpt,
+        });
+        sendJson(res, 200, { session: advanced.session });
         return;
       }
 
@@ -194,18 +301,56 @@ export async function createNovelHarnessServer(options?: {
         const body = await readJsonBody<{
           sessionId?: string;
           queryFallback?: string;
+          userExcerpt?: string;
           choices?: EmpathyIntakeChoice[];
           skipAll?: boolean;
         }>(req);
         const result = await kernel.ctx.storyCrew.commitEmpathyIntake({
           sessionId: body.sessionId,
           queryFallback: body.queryFallback,
+          userExcerpt: body.userExcerpt,
           choices: body.choices,
           skipAll: body.skipAll,
         });
+
+        const rawQuery =
+          (body.sessionId ? intakeSessionQueries.get(body.sessionId) : undefined) ||
+          body.queryFallback?.trim() ||
+          '';
+        const extraWhispers: string[] = [];
+        for (const ch of body.choices ?? []) {
+          if (ch.skipped) continue;
+          if (ch.freeWhisper?.trim()) extraWhispers.push(ch.freeWhisper.trim());
+          if (ch.textValue?.trim()) extraWhispers.push(ch.textValue.trim());
+          for (const ans of ch.answers ?? []) {
+            if (ans.skipped) continue;
+            if (ans.freeWhisper?.trim()) extraWhispers.push(ans.freeWhisper.trim());
+            if (ans.textValue?.trim()) extraWhispers.push(ans.textValue.trim());
+          }
+        }
+        const keywords = extractInspirationKeywords(rawQuery, extraWhispers);
+        const commitModel = extractRealModelFromSteps(result.telemetrySteps);
+        const stored = kernel.canon.getProject(result.project.id);
+        if (stored) {
+          if (rawQuery) stored.sourceQuery = rawQuery;
+          if (keywords.length > 0) stored.inspirationKeywords = keywords;
+          if (commitModel) stored.creatorModel = commitModel;
+          kernel.canon.updateProject(stored);
+        }
+
+        const curatedMap = buildCuratedMap(resolveCuratedPicks(kernel.canon));
+        const enrichedProject = enrichProjectForDisplay(
+          kernel.canon,
+          stored ?? result.project,
+          'reader',
+          curatedMap,
+        );
         sendJson(res, 201, {
-          project: result.project,
-          detail: result.detail,
+          project: enrichedProject,
+          detail: {
+            ...result.detail,
+            project: enrichedProject,
+          },
         });
         return;
       }
@@ -225,16 +370,64 @@ export async function createNovelHarnessServer(options?: {
       // ---- Projects ----
       if (method === 'GET' && pathname === '/api/projects') {
         const mode: PresentationMode = url.searchParams.get('mode') === 'root' ? 'root' : 'reader';
+        const curatedMap = buildCuratedMap(resolveCuratedPicks(kernel.canon));
         const rawList = kernel.canon.listProjects();
-        const projects =
-          mode === 'root'
-            ? rawList
-            : rawList.map((p) => ({
-                ...p,
-                dnaCard: undefined,
-                storyBible: undefined,
-              }));
+        const projects = rawList.map((p) =>
+          enrichProjectForDisplay(kernel.canon, p, mode, curatedMap),
+        );
         sendJson(res, 200, { projects });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/projects/batch-delete') {
+        const body = await readJsonBody<{ projectIds?: string[] }>(req);
+        const ids = Array.from(
+          new Set((Array.isArray(body.projectIds) ? body.projectIds : []).map((s) => s.trim()).filter(Boolean)),
+        );
+        if (ids.length === 0) {
+          sendJson(res, 400, { error: '请选择要移出书架的书卷' });
+          return;
+        }
+        const deletedIds: string[] = [];
+        for (const id of ids) {
+          if (kernel.canon.getProject(id)) {
+            kernel.canon.deleteProject(id);
+            deletedIds.push(id);
+          }
+        }
+        sendJson(res, 200, {
+          deletedIds,
+          curatedPicks: resolveCuratedPicks(kernel.canon),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/projects/batch-export') {
+        const body = await readJsonBody<{ projectIds?: string[] }>(req);
+        const ids = Array.from(
+          new Set((Array.isArray(body.projectIds) ? body.projectIds : []).map((s) => s.trim()).filter(Boolean)),
+        );
+        if (ids.length === 0) {
+          sendJson(res, 400, { error: '请选择要下载全文的书卷' });
+          return;
+        }
+        const files: Array<{
+          projectId: string;
+          filename: string;
+          content: string;
+          chapterCount: number;
+        }> = [];
+        for (const id of ids) {
+          const exported = buildProjectExportTxt(kernel.canon, id);
+          if (exported) {
+            files.push({ projectId: id, ...exported });
+          }
+        }
+        if (files.length === 0) {
+          sendJson(res, 404, { error: '未找到可导出的书卷' });
+          return;
+        }
+        sendJson(res, 200, { files });
         return;
       }
 
@@ -269,13 +462,37 @@ export async function createNovelHarnessServer(options?: {
         if (method === 'GET' && subPath === '') {
           const mode: PresentationMode =
             url.searchParams.get('mode') === 'root' ? 'root' : 'reader';
-          sendJson(res, 200, kernel.ctx.storyCrew.getProjectDetailForPresentation(projectId, mode));
+          const detail = kernel.ctx.storyCrew.getProjectDetailForPresentation(projectId, mode);
+          const curatedMap = buildCuratedMap(resolveCuratedPicks(kernel.canon));
+          sendJson(res, 200, {
+            ...detail,
+            project: enrichProjectForDisplay(kernel.canon, detail.project, mode, curatedMap),
+          });
+          return;
+        }
+
+        if (method === 'GET' && subPath === '/export.txt') {
+          const branchId = url.searchParams.get('branchId') || undefined;
+          const exported = buildProjectExportTxt(kernel.canon, projectId, branchId);
+          if (!exported) {
+            sendJson(res, 404, { error: '书卷不存在' });
+            return;
+          }
+          res.writeHead(200, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Content-Disposition': `attachment; filename="story.txt"; filename*=UTF-8''${encodeURIComponent(exported.filename)}`,
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.end(exported.content);
           return;
         }
 
         if (method === 'DELETE' && subPath === '') {
           kernel.canon.deleteProject(projectId);
-          sendJson(res, 200, { deleted: true });
+          sendJson(res, 200, {
+            deleted: true,
+            curatedPicks: resolveCuratedPicks(kernel.canon),
+          });
           return;
         }
 
@@ -314,14 +531,22 @@ export async function createNovelHarnessServer(options?: {
               },
             });
 
-            const detail = kernel.ctx.storyCrew.getProjectDetailForPresentation(projectId, mode);
+            syncProjectRealCreatorModel(
+              projectId,
+              extractRealModelFromSteps(chapter.telemetry?.steps),
+            );
+            const rawDetail = kernel.ctx.storyCrew.getProjectDetailForPresentation(projectId, mode);
+            const curatedMap = buildCuratedMap(resolveCuratedPicks(kernel.canon));
+            const detail = {
+              ...rawDetail,
+              project: enrichProjectForDisplay(kernel.canon, rawDetail.project, mode, curatedMap),
+            };
             const sanitizedChapter =
               detail.chapters.find((c) => c.id === chapter.id) ?? chapter;
             emitSse('done', { chapter: sanitizedChapter, detail });
           } catch (streamErr) {
             if (!abortController.signal.aborted) {
-              const msg = streamErr instanceof Error ? streamErr.message : String(streamErr);
-              emitSse('error', { error: msg });
+              emitSse('error', { error: redactErrorMessage(streamErr) });
             }
           } finally {
             if (!res.writableEnded) {
@@ -392,6 +617,18 @@ export async function createNovelHarnessServer(options?: {
           return;
         }
 
+        // ---- v3.1 Root-Only Retry Chapter Scribe (Historical Backfill Safety-Gated) ----
+        const retryScribeMatch = subPath.match(/^\/chapters\/([^/]+)\/retry-scribe$/);
+        if (method === 'POST' && retryScribeMatch) {
+          const chapterId = decodeURIComponent(retryScribeMatch[1]);
+          const result = await kernel.ctx.storyCrew.retryChapterScribe({
+            projectId,
+            chapterId,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+
         if (method === 'POST' && subPath === '/pilots') {
           const body = await readJsonBody<{ feedback?: string }>(req);
           const batch = await kernel.ctx.storyCrew.shootPilots(projectId, body.feedback);
@@ -413,6 +650,10 @@ export async function createNovelHarnessServer(options?: {
         if (method === 'POST' && subPath === '/chapters/next') {
           const body = await readJsonBody<{ branchId?: string }>(req);
           const chapter = await kernel.ctx.storyCrew.produceNextChapter(projectId, body.branchId);
+          syncProjectRealCreatorModel(
+            projectId,
+            extractRealModelFromSteps(chapter.telemetry?.steps),
+          );
           sendJson(res, 200, {
             chapter,
             detail: kernel.ctx.storyCrew.getProjectDetail(projectId),
@@ -543,8 +784,7 @@ export async function createNovelHarnessServer(options?: {
 
       sendJson(res, 404, { error: `Not Found: ${method} ${pathname}` });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      sendJson(res, 500, { error: message });
+      sendJson(res, 500, { error: redactErrorMessage(err) });
     }
   };
 
@@ -554,8 +794,18 @@ export async function createNovelHarnessServer(options?: {
 
   let actualPort = port;
   if (shouldListen) {
-    await new Promise<void>((resolve) => {
-      server.listen(port, host, () => resolve());
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        server.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(port, host);
     });
     const addr = server.address();
     actualPort = typeof addr === 'object' && addr ? addr.port : port;
@@ -611,7 +861,10 @@ export async function createNovelHarnessServer(options?: {
     dispatch,
     close: async () => {
       if (shouldListen) {
-        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections?.();
+        });
       }
       await kernel.stop();
     },
@@ -619,12 +872,37 @@ export async function createNovelHarnessServer(options?: {
 }
 
 // Direct CLI boot
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
+const isDirectCliBoot = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      fs.realpathSync(path.resolve(process.argv[1])) ===
+      fs.realpathSync(path.resolve(__filename))
+    );
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(__filename);
+  }
+})();
+
+if (isDirectCliBoot) {
   createNovelHarnessServer()
-    .then(({ port }) => {
+    .then((handle) => {
       console.log(`\n🎬 StoryCrew · 私享剧场 (Novel Harness) 已启动！`);
-      console.log(`   访问地址：http://127.0.0.1:${port}`);
+      console.log(`   访问地址：http://127.0.0.1:${handle.port}`);
       console.log(`   后台内核：DeepSeek Harness (@deepseek-ai/cordis) + SQLite Event-Sourcing\n`);
+
+      let closing = false;
+      const shutdown = (sig: string) => {
+        if (closing) return;
+        closing = true;
+        console.log(`\n收到 ${sig}，正在优雅关闭服务与数据库...`);
+        void handle
+          .close()
+          .then(() => process.exit(0))
+          .catch(() => process.exit(1));
+      };
+      process.on('SIGINT', () => shutdown('SIGINT'));
+      process.on('SIGTERM', () => shutdown('SIGTERM'));
     })
     .catch((err) => {
       console.error('启动失败:', err);

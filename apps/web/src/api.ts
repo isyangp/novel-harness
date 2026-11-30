@@ -3,6 +3,7 @@ import type {
   CharacterSecretDiary,
   CrewPreset,
   CrewRole,
+  CuratedPickItem,
   EmpathyIntakeChoice,
   EmpathyIntakeSession,
   HarnessRuntimeConfig,
@@ -22,6 +23,14 @@ export interface CatalogResponse {
   roleLabels: Record<CrewRole, { title: string; tier: 'creative' | 'fast'; desc: string }>;
   plugins: RegisteredPluginInfo[];
   runtimeConfig: HarnessRuntimeConfig;
+  curatedPicks?: CuratedPickItem[];
+}
+
+export interface BatchExportFile {
+  projectId: string;
+  filename: string;
+  content: string;
+  chapterCount: number;
 }
 
 export interface ProviderTestResponse {
@@ -51,24 +60,88 @@ export const api = {
   getProject: (id: string, mode: PresentationMode = 'reader') =>
     request<ProjectDetailResponse>(`/api/projects/${id}?mode=${mode}`),
   deleteProject: (id: string) =>
-    request<{ deleted: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
-
-  // v3.0 Frontstage Empathy Intake
-  startIntake: (query: string) =>
-    request<{ session: EmpathyIntakeSession }>('/api/intake/start', {
-      method: 'POST',
-      body: JSON.stringify({ query }),
+    request<{ deleted: boolean; curatedPicks?: CuratedPickItem[] }>(`/api/projects/${id}`, {
+      method: 'DELETE',
     }),
 
-  commitIntake: (payload: {
-    sessionId?: string;
-    queryFallback?: string;
-    choices?: EmpathyIntakeChoice[];
-    skipAll?: boolean;
-  }) =>
+  batchDeleteProjects: (projectIds: string[]) =>
+    request<{ deletedIds: string[]; curatedPicks: CuratedPickItem[] }>(
+      '/api/projects/batch-delete',
+      {
+        method: 'POST',
+        body: JSON.stringify({ projectIds }),
+      },
+    ),
+
+  batchExportProjects: (projectIds: string[]) =>
+    request<{ files: BatchExportFile[] }>('/api/projects/batch-export', {
+      method: 'POST',
+      body: JSON.stringify({ projectIds }),
+    }),
+
+  getExportTxtUrl: (projectId: string, branchId?: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/export.txt${
+      branchId ? `?branchId=${encodeURIComponent(branchId)}` : ''
+    }`,
+
+  // Curated Picks ("今日拾遗")
+  getCuratedPicks: () => request<{ picks: CuratedPickItem[] }>('/api/curated'),
+
+  addCuratedProjects: (projectIds: string[]) =>
+    request<{ picks: CuratedPickItem[] }>('/api/curated', {
+      method: 'POST',
+      body: JSON.stringify({ projectIds }),
+    }),
+
+  removeCuratedPick: (pickIdOrProjectId: string) =>
+    request<{ picks: CuratedPickItem[] }>(
+      `/api/curated/${encodeURIComponent(pickIdOrProjectId)}`,
+      { method: 'DELETE' },
+    ),
+
+  // v3.0 Frontstage Empathy Intake (supports formal multi-round /start -> /turn -> /commit)
+  startIntake: (
+    query: string,
+    options?: {
+      userExcerpt?: string;
+      flowMode?: 'formal' | 'legacy';
+      maxRounds?: number;
+    },
+  ) =>
+    request<{ session: EmpathyIntakeSession }>('/api/intake/start', {
+      method: 'POST',
+      body: JSON.stringify({ query, ...options }),
+    }),
+
+  advanceIntake: (
+    payload: {
+      sessionId: string;
+      choice?: EmpathyIntakeChoice;
+      choices?: EmpathyIntakeChoice[];
+      userExcerpt?: string;
+    },
+    signal?: AbortSignal,
+  ) =>
+    request<{ session: EmpathyIntakeSession }>('/api/intake/turn', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  commitIntake: (
+    payload: {
+      sessionId?: string;
+      queryFallback?: string;
+      userExcerpt?: string;
+      choices?: EmpathyIntakeChoice[];
+      skipAll?: boolean;
+    },
+    signal?: AbortSignal,
+  ) =>
     request<{ project: StoryProject; detail: ProjectDetailResponse }>('/api/intake/commit', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     }),
 
   // v3.0 True SSE Streaming Chapter Generation
@@ -206,6 +279,16 @@ export const api = {
       `/api/projects/${projectId}/chapters/${chapterId}/actor-whisper`,
       { method: 'POST' },
     ),
+
+  retryChapterScribe: (projectId: string, chapterId: string) =>
+    request<{
+      chapter: ChapterNode;
+      workspace: StoryWorkspaceSnapshot;
+      revision: number;
+      mode: 'head_full' | 'historical_backfill';
+    }>(`/api/projects/${projectId}/chapters/${chapterId}/retry-scribe`, {
+      method: 'POST',
+    }),
 
   updateRuntimeConfig: (config: Partial<HarnessRuntimeConfig>) =>
     request<{ runtimeConfig: HarnessRuntimeConfig }>('/api/runtime/config', {
