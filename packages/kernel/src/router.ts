@@ -11,10 +11,12 @@ import {
   invokeAgentBridge,
   invokeDshSdk,
   invokeOpenAICompat,
+  invokeOpenAICompatStream,
   PrefixCacheTracker,
   type CustomModelInvoker,
   type ModelInvocationRequest,
   type ModelInvocationResult,
+  type ModelStreamCallbacks,
   type ProviderTestResult,
 } from './providers.js';
 
@@ -82,6 +84,7 @@ export class ModelRouterService extends Service {
 
     if (patch.activeMode) next.activeMode = patch.activeMode;
     if (patch.pipelineVersion) next.pipelineVersion = patch.pipelineVersion;
+    if (patch.activeProfile) next.activeProfile = patch.activeProfile;
     if (typeof patch.maxNgRetries === 'number') {
       next.maxNgRetries = Math.max(0, Math.min(5, Math.floor(patch.maxNgRetries)));
     }
@@ -210,6 +213,77 @@ export class ModelRouterService extends Service {
 
     if (provider.type === 'dsh_sdk') {
       return invokeDshSdk(provider, route.model, fullReq, this.cacheTracker);
+    }
+
+    throw new Error(`不支持的模型后端类型 "${provider.type}"（禁止静默降级）`);
+  }
+
+  /**
+   * First-class SSE streaming invocation for hot-path chapter writing.
+   * Streams real tokens from DeepSeek / OpenAI-compatible APIs via `callbacks.onToken`.
+   */
+  async invokeStream(
+    req: Omit<ModelInvocationRequest, 'temperature' | 'enablePrefixCache'> & {
+      temperature?: number;
+      enablePrefixCache?: boolean;
+      standInOutputHint?: number;
+    },
+    callbacks?: ModelStreamCallbacks,
+  ): Promise<ModelInvocationResult> {
+    const route = this.getRouteForRole(req.role);
+    const provider = this.config.providers.find((p) => p.id === route.providerId);
+    const fullReq: ModelInvocationRequest = {
+      pluginId: req.pluginId,
+      role: req.role,
+      stablePrefixPrompt: req.stablePrefixPrompt,
+      dynamicUserPrompt: req.dynamicUserPrompt,
+      temperature: req.temperature ?? route.temperature,
+      enablePrefixCache: req.enablePrefixCache ?? route.enablePrefixCache,
+      jsonMode: req.jsonMode,
+      maxTokens: req.maxTokens,
+      signal: req.signal,
+    };
+
+    if (!provider) {
+      if (this.config.activeMode === 'standin') {
+        return buildStandInResult(fullReq, route.model, this.cacheTracker, req.standInOutputHint);
+      }
+      throw new Error(`未找到角色 "${req.role}" 对应的模型后端 "${route.providerId}"，禁止静默降级为替身模板`);
+    }
+
+    if (provider.type === 'standin') {
+      return buildStandInResult(fullReq, route.model, this.cacheTracker, req.standInOutputHint);
+    }
+
+    if (provider.type === 'openai_compat') {
+      return invokeOpenAICompatStream(provider, route.model, fullReq, this.cacheTracker, callbacks);
+    }
+
+    if (provider.type === 'agent_bridge') {
+      if (!this.customInvoker) {
+        throw new Error(
+          `当前路由指向 agent_bridge，但尚未注册 customInvoker（请通过桥接脚本挂载或切换到 deepseek / standin）`,
+        );
+      }
+      const res = await invokeAgentBridge(
+        this.customInvoker,
+        provider,
+        route.model,
+        fullReq,
+        this.cacheTracker,
+      );
+      if (callbacks?.onToken && res.text) {
+        callbacks.onToken(res.text);
+      }
+      return res;
+    }
+
+    if (provider.type === 'dsh_sdk') {
+      const res = await invokeDshSdk(provider, route.model, fullReq, this.cacheTracker);
+      if (callbacks?.onToken && res.text) {
+        callbacks.onToken(res.text);
+      }
+      return res;
     }
 
     throw new Error(`不支持的模型后端类型 "${provider.type}"（禁止静默降级）`);

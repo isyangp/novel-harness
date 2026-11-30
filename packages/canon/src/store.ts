@@ -10,10 +10,19 @@ import type {
   DirectorDirective,
   FutureBeat,
   HarnessRuntimeConfig,
+  PendingReaderNote,
   StoryBranch,
   StoryProject,
+  StoryWorkspaceSnapshot,
   WorldSnapshot,
 } from '@novel-harness/contracts';
+
+interface BranchOverlay {
+  pendingDirectives: DirectorDirective[];
+  futureBeats: FutureBeat[];
+  characterPatches: Record<string, Partial<CharacterState>>;
+  workspaceOverride?: StoryWorkspaceSnapshot;
+}
 
 interface PreproducedRow {
   chapter_id: string;
@@ -321,9 +330,8 @@ export class CanonStore {
     }
 
     let snapshot: WorldSnapshot;
-    const latestId = row.head_chapter_id ?? row.fork_from_chapter_id;
-    if (latestId) {
-      const latestChapter = this.getChapter(latestId);
+    if (row.head_chapter_id) {
+      const latestChapter = this.getChapter(row.head_chapter_id);
       snapshot = latestChapter
         ? structuredClone(latestChapter.worldSnapshot)
         : (JSON.parse(row.base_snapshot_json) as WorldSnapshot);
@@ -333,11 +341,11 @@ export class CanonStore {
 
     snapshot.branchId = branchId;
 
-    const overlay = JSON.parse(row.pending_overlay_json) as {
-      pendingDirectives?: DirectorDirective[];
-      futureBeats?: FutureBeat[];
-      characterPatches?: Record<string, Partial<CharacterState>>;
-    };
+    const overlay = JSON.parse(row.pending_overlay_json) as Partial<BranchOverlay>;
+
+    if (overlay.workspaceOverride) {
+      snapshot.workspace = structuredClone(overlay.workspaceOverride);
+    }
 
     if (overlay.pendingDirectives?.length) {
       const existingIds = new Set(snapshot.pendingDirectives.map((d) => d.id));
@@ -369,35 +377,30 @@ export class CanonStore {
     return snapshot;
   }
 
-  private getBranchOverlay(branchId: string): {
-    pendingDirectives: DirectorDirective[];
-    futureBeats: FutureBeat[];
-    characterPatches: Record<string, Partial<CharacterState>>;
-  } {
+  private getBranchOverlay(branchId: string): BranchOverlay {
     const row = this.db
       .prepare('SELECT pending_overlay_json FROM branches WHERE id = ?')
       .get(branchId) as { pending_overlay_json: string } | undefined;
     if (!row) {
       return { pendingDirectives: [], futureBeats: [], characterPatches: {} };
     }
-    return JSON.parse(row.pending_overlay_json) as {
-      pendingDirectives: DirectorDirective[];
-      futureBeats: FutureBeat[];
-      characterPatches: Record<string, Partial<CharacterState>>;
-    };
+    return JSON.parse(row.pending_overlay_json) as BranchOverlay;
   }
 
-  private saveBranchOverlay(
-    branchId: string,
-    overlay: {
-      pendingDirectives: DirectorDirective[];
-      futureBeats: FutureBeat[];
-      characterPatches: Record<string, Partial<CharacterState>>;
-    },
-  ): void {
+  private saveBranchOverlay(branchId: string, overlay: BranchOverlay): void {
     this.db
       .prepare('UPDATE branches SET pending_overlay_json = ? WHERE id = ?')
       .run(JSON.stringify(overlay), branchId);
+  }
+
+  /**
+   * Atomically updates an existing chapter row (used by v3 async cold-path scribe persistence
+   * and Root on-demand actor-whisper caching without mutating ancestor chapters or other branches).
+   */
+  updateChapter(chapter: ChapterNode): void {
+    this.db
+      .prepare('UPDATE chapters SET data_json = ? WHERE id = ?')
+      .run(JSON.stringify(chapter), chapter.id);
   }
 
   appendChapter(chapter: ChapterNode): void {
@@ -428,6 +431,7 @@ export class CanonStore {
       const remainingIds = new Set(chapter.worldSnapshot.pendingDirectives.map((d) => d.id));
       overlay.pendingDirectives = overlay.pendingDirectives.filter((d) => remainingIds.has(d.id));
       overlay.characterPatches = {};
+      delete overlay.workspaceOverride;
       // Keep future beats now baked into chapter.worldSnapshot so remove duplicates from overlay
       const bakedBeatIds = new Set(chapter.worldSnapshot.futureBeats.map((b) => b.id));
       overlay.futureBeats = overlay.futureBeats.filter((b) => !bakedBeatIds.has(b.id));
@@ -536,7 +540,21 @@ export class CanonStore {
     };
     clonedSnapshot.pendingDirectives = [];
 
-    const overlay = {
+    // v3.0: If the forked chapter carries a StoryWorkspaceSnapshot, gently prime the forked branch's
+    // whisperMd and pendingReaderNotes without mutating a single byte on the parent branch!
+    if (clonedSnapshot.workspace) {
+      clonedSnapshot.workspace.pendingReaderNotes = [
+        {
+          id: `note_fork_${crypto.randomUUID().slice(0, 8)}`,
+          note: `平行分支起点（自第${sourceChapter.chapterNumber}章后改写走向）：${params.hypothesis}`,
+          createdAtChapter: sourceChapter.chapterNumber,
+          status: 'active',
+        },
+      ];
+      clonedSnapshot.workspace.whisperMd = `从第${sourceChapter.chapterNumber}章之后走向一条全新分支：${params.hypothesis}。请自然顺着上章结尾衔接，不生硬解释，让人物与局势按新因果展开。`;
+    }
+
+    const overlay: BranchOverlay = {
       pendingDirectives: [forkDirective],
       futureBeats: [] as FutureBeat[],
       characterPatches: {} as Record<string, Partial<CharacterState>>,
@@ -654,6 +672,64 @@ export class CanonStore {
       patch,
     });
     return snapshot;
+  }
+
+  /**
+   * v3.0 Branch-isolated workspace edit (Root Author's Notebook or AdaptiveDispatcher update).
+   * Bumps branch revision & invalidates stale LookAhead without ever mutating parent branches.
+   */
+  saveWorkspaceOverride(
+    projectId: string,
+    branchId: string,
+    workspace: StoryWorkspaceSnapshot,
+    reason = 'manual_edit',
+  ): { revision: number; snapshot: WorldSnapshot } {
+    const overlay = this.getBranchOverlay(branchId);
+    overlay.workspaceOverride = structuredClone(workspace);
+    this.saveBranchOverlay(branchId, overlay);
+    const revision = this.bumpBranchRevision(branchId);
+    const snapshot = this.getActiveSnapshot(projectId, branchId);
+    this.appendEventInternal(projectId, branchId, snapshot.chapterNumber, 'WORKSPACE_UPDATED', {
+      reason,
+      codexCount: workspace.codex.length,
+      recentSummariesCount: workspace.recentSummaries.length,
+      hasWhisper: workspace.whisperMd.trim().length > 0,
+    });
+    return { revision, snapshot };
+  }
+
+  /**
+   * v3.0 Reader light-note gravity queue: adds a gentle note to the branch workspace
+   * without mutating any other branch, bumps revision, and invalidates stale LookAhead.
+   */
+  addReaderNote(
+    projectId: string,
+    branchId: string,
+    note: PendingReaderNote,
+  ): { revision: number; workspace: StoryWorkspaceSnapshot } {
+    const snapshot = this.getActiveSnapshot(projectId, branchId);
+    const ws: StoryWorkspaceSnapshot = snapshot.workspace
+      ? structuredClone(snapshot.workspace)
+      : {
+          version: 3,
+          soulMd: snapshot.recentSummary || '',
+          codex: [],
+          volumeMilestonesMd: '',
+          recentSummaries: [],
+          whisperMd: '',
+          pendingReaderNotes: [],
+        };
+    ws.pendingReaderNotes.push(note);
+    const overlay = this.getBranchOverlay(branchId);
+    overlay.workspaceOverride = ws;
+    this.saveBranchOverlay(branchId, overlay);
+    const revision = this.bumpBranchRevision(branchId);
+    this.appendEventInternal(projectId, branchId, snapshot.chapterNumber, 'READER_NOTE_ADDED', {
+      noteId: note.id,
+      note: note.note,
+      selectedExcerpt: note.selectedExcerpt,
+    });
+    return { revision, workspace: ws };
   }
 
   // ---------- Look-Ahead Pre-Production Buffer ----------

@@ -1,8 +1,13 @@
 export type StoryMode = 'original_remix' | 'parallel_fanfic';
 
-export type PipelineVersion = 'v1' | 'v2';
+export type PipelineVersion = 'v1' | 'v2' | 'v3';
+
+export type PresentationMode = 'reader' | 'root';
+
+export type HarnessProfileId = 'webnovel-flow' | 'literary-polish' | 'legacy-v2';
 
 export type CrewRole =
+  | 'empathy_intake'
   | 'dna_decoder'
   | 'priming_assistant'
   | 'director'
@@ -10,7 +15,9 @@ export type CrewRole =
   | 'actor_sandbox'
   | 'canon_steward'
   | 'prose_renderer'
-  | 'critic_linter';
+  | 'critic_linter'
+  | 'async_scribe'
+  | 'adaptive_dispatcher';
 
 export type ModelProviderType = 'standin' | 'openai_compat' | 'dsh_sdk' | 'agent_bridge';
 
@@ -321,6 +328,106 @@ export interface WorldSnapshot {
   livingAnchors?: LivingAnchor[];
   unpaidDebts?: UnpaidDebt[];
   miniArc?: MiniArcState;
+  /** v3.0 活态手稿工作区（01_soul / 02_codex / 03_timeline / 04_whisper，随章节与分叉原子快照） */
+  workspace?: StoryWorkspaceSnapshot;
+}
+
+// ---------- Novel Harness v3.0 Minimal Workspace, Empathy Intake & Context Seams ----------
+
+export type CodexCategory =
+  | 'character'
+  | 'world_power'
+  | 'location_faction'
+  | 'thread_anchor';
+
+export interface CodexEntry {
+  id: string;
+  category: CodexCategory;
+  title: string;
+  aliases: string[];
+  summary: string;
+  alwaysActive?: boolean;
+  status: 'active' | 'resolved' | 'deceased' | 'archived';
+  introducedChapter: number;
+  lastMentionedChapter: number;
+}
+
+export interface RecentChapterSummary {
+  chapterNumber: number;
+  title: string;
+  summary: string;
+}
+
+export interface PendingReaderNote {
+  id: string;
+  note: string;
+  selectedExcerpt?: string;
+  createdAtChapter: number;
+  status: 'active' | 'woven';
+}
+
+export interface StoryWorkspaceSnapshot {
+  version: 3;
+  soulMd: string;
+  codex: CodexEntry[];
+  volumeMilestonesMd: string;
+  recentSummaries: RecentChapterSummary[];
+  whisperMd: string;
+  pendingReaderNotes: PendingReaderNote[];
+}
+
+export interface EmpathySliceOption {
+  id: string;
+  excerpt: string;
+  caption?: string;
+}
+
+export interface EmpathyPromptStep {
+  stepIndex: number;
+  gentleQuestion: string;
+  options: EmpathySliceOption[];
+  allowSkipLabel: string;
+}
+
+export interface EmpathyIntakeChoice {
+  stepIndex: number;
+  optionId?: string;
+  skipped?: boolean;
+  freeWhisper?: string;
+}
+
+export interface EmpathyIntakeSession {
+  id: string;
+  sourceQuery: string;
+  steps: EmpathyPromptStep[];
+  selectedChoices: EmpathyIntakeChoice[];
+  prelude?: {
+    bookTitle: string;
+    epigraph: string;
+  };
+  createdAt: string;
+}
+
+export type ContextSlot =
+  | 'soul_prefix'
+  | 'timeline_memory'
+  | 'codex_active'
+  | 'recent_prose'
+  | 'whisper_tail';
+
+export interface ContextSlice {
+  id: string;
+  slot: ContextSlot;
+  priority: number;
+  content: string;
+}
+
+export interface AssembledChapterContext {
+  stablePrefixPrompt: string;
+  dynamicUserPrompt: string;
+  activatedCodexIds: string[];
+  activatedCodexTitles: string[];
+  slices: ContextSlice[];
 }
 
 export interface IsolationAudit {
@@ -362,7 +469,11 @@ export type CanonEventType =
   | 'FUTURE_BEAT_PINNED'
   | 'MANUAL_STATE_PATCH'
   | 'BRANCH_FORKED'
-  | 'CHAPTER_RETAKEN';
+  | 'CHAPTER_RETAKEN'
+  | 'READER_NOTE_ADDED'
+  | 'WORKSPACE_UPDATED'
+  | 'VOLUME_COMPACTED'
+  | 'ACTOR_WHISPER_GENERATED';
 
 export interface CanonEvent {
   id: string;
@@ -498,6 +609,11 @@ export interface ChapterNode {
   stickyNote?: WriterStickyNote;
   rawDraftWordCount?: number;
   editorSummary?: string;
+  /** v3.0 极简遥测与按需唤醒记录（仅 Root 模式可见） */
+  codexActivatedIds?: string[];
+  compactionTriggered?: boolean;
+  dispatcherTriggered?: boolean;
+  streamed?: boolean;
   createdAt: string;
 }
 
@@ -505,6 +621,10 @@ export interface StoryProject {
   id: string;
   title: string;
   logline: string;
+  /** v3.0 扉页极简留白引语（零懂哥评语） */
+  epigraph?: string;
+  harnessVersion?: 1 | 2 | 3;
+  intakeSessionId?: string;
   sourceHookId?: string;
   dnaCard?: BookDnaCard;
   prelude?: ReaderPrelude;
@@ -541,6 +661,7 @@ export interface RoleModelRoute {
 export interface HarnessRuntimeConfig {
   activeMode: ModelProviderType;
   pipelineVersion?: PipelineVersion;
+  activeProfile?: HarnessProfileId;
   providers: ProviderEndpointConfig[];
   roleRoutes: Record<CrewRole, RoleModelRoute>;
   maxNgRetries: number;
@@ -591,6 +712,7 @@ export interface ContinuityIssue {
 }
 
 export interface ProjectDetailResponse {
+  presentationMode?: PresentationMode;
   project: StoryProject;
   branches: StoryBranch[];
   chapters: ChapterNode[];

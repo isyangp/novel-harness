@@ -7,25 +7,37 @@ import type {
   CharacterSecretDiary,
   CharacterState,
   DirectorDirective,
+  EmpathyIntakeChoice,
+  EmpathyIntakeSession,
   FutureBeat,
   InternalStoryBible,
   LivingAnchor,
+  PendingReaderNote,
   PilotBatch,
+  PresentationMode,
   ProjectDetailResponse,
   SeedCharacterSpec,
   StepTelemetry,
   StoryBranch,
   StoryCustomization,
   StoryProject,
+  StoryWorkspaceSnapshot,
   UnpaidDebt,
   WorldSecret,
   WorldSnapshot,
 } from '@novel-harness/contracts';
+import type { ModelStreamCallbacks } from '@novel-harness/kernel';
 import '@novel-harness/kernel';
 import { getHookCardById, getPresetById } from './catalog.js';
+import { adaptiveDispatcherPlugin } from './harness/adaptiveDispatcher.js';
+import { asyncScribePlugin } from './harness/asyncScribe.js';
+import { contextAssemblerPlugin } from './harness/contextAssembler.js';
+import { directStreamWriterPlugin } from './harness/directStreamWriter.js';
+import { offstageActorPlugin } from './harness/offstageActor.js';
 import { actorSandboxPlugin } from './plugins/actorSandbox.js';
 import { directorPlugin } from './plugins/director.js';
 import { dnaDecoderPlugin } from './plugins/dnaDecoder.js';
+import { empathyIntakePlugin } from './plugins/empathyIntake.js';
 import { primingAssistantPlugin } from './plugins/primingAssistant.js';
 import {
   getActiveBlacklist,
@@ -162,8 +174,682 @@ function aggregateTelemetry(steps: StepTelemetry[], ngRetries: number): ChapterT
 }
 
 export class StoryCrewOrchestrator extends Service {
+  /** Tracks background cold-path scribe/dispatcher tasks per project+branch so rapid next-chapter reads never race. */
+  private readonly inFlightColdPaths = new Map<string, Promise<void>>();
+
   constructor(ctx: Context) {
     super(ctx, 'storyCrew');
+  }
+
+  private coldPathKey(projectId: string, branchId: string): string {
+    return `${projectId}::${branchId}`;
+  }
+
+  async waitForColdPath(projectId: string, branchId: string): Promise<void> {
+    const pending = this.inFlightColdPaths.get(this.coldPathKey(projectId, branchId));
+    if (pending) {
+      await pending.catch(() => {});
+    }
+  }
+
+  private isV3WorkspaceProject(project: StoryProject, snapshot: WorldSnapshot): boolean {
+    const cfg = this.ctx.modelRouter.getConfig();
+    if (cfg.activeProfile === 'legacy-v2' || cfg.pipelineVersion === 'v1' || cfg.pipelineVersion === 'v2') {
+      return false;
+    }
+    return project.harnessVersion === 3 || Boolean(snapshot.workspace);
+  }
+
+  // ============================================================================
+  // Novel Harness v3.0: Frontstage Empathy Intake + Minimalist `webnovel-flow`
+  // ============================================================================
+
+  async startEmpathyIntake(
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<{ session: EmpathyIntakeSession; telemetrySteps: StepTelemetry[] }> {
+    return this.ctx.empathyIntake.startIntake(query, signal);
+  }
+
+  async commitEmpathyIntake(params: {
+    sessionId?: string;
+    queryFallback?: string;
+    choices?: EmpathyIntakeChoice[];
+    skipAll?: boolean;
+    signal?: AbortSignal;
+  }): Promise<{
+    project: StoryProject;
+    detail: ProjectDetailResponse;
+    telemetrySteps: StepTelemetry[];
+  }> {
+    const { committed } = await this.ctx.empathyIntake.commitIntake(params);
+    const now = new Date().toISOString();
+    const projectId = `proj_${crypto.randomUUID().slice(0, 8)}`;
+    const branchId = `br_main_${crypto.randomUUID().slice(0, 6)}`;
+
+    const project: StoryProject = {
+      id: projectId,
+      title: committed.bookTitle,
+      logline: committed.epigraph,
+      epigraph: committed.epigraph,
+      harnessVersion: 3,
+      intakeSessionId: params.sessionId,
+      prelude: {
+        displayTitle: committed.bookTitle,
+        evocativeQuote: committed.epigraph,
+        moodWhisper: '',
+        optionalTweaks: [],
+      },
+      customization: {
+        worldStage: committed.worldStage,
+        relationshipTension: '',
+        sweetAngstRatio: '',
+        mode: 'original_remix',
+        presetId: 'xuanhuan_passion',
+        tweaks: [],
+      },
+      activeBranchId: branchId,
+      activePresetId: 'xuanhuan_passion',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const mainBranch: StoryBranch = {
+      id: branchId,
+      projectId,
+      name: '主线',
+      parentBranchId: null,
+      forkFromChapterId: null,
+      forkFromChapterNumber: 0,
+      headChapterId: null,
+      createdAt: now,
+    };
+
+    const snapshot: WorldSnapshot = {
+      projectId,
+      branchId,
+      chapterNumber: 0,
+      timelineLabel: '序幕',
+      currentSceneLocation: '',
+      tensionLevel: 50,
+      worldRules: [],
+      characters: [],
+      secrets: [],
+      foreshadowing: [],
+      futureBeats: [],
+      pendingDirectives: [],
+      recentSummary: committed.epigraph,
+      schemaVersion: 3,
+      workspace: committed.workspace,
+    };
+
+    this.ctx.canon.createProject(project, mainBranch, snapshot);
+
+    return {
+      project,
+      detail: this.getProjectDetailForPresentation(projectId, 'reader'),
+      telemetrySteps: committed.telemetrySteps,
+    };
+  }
+
+  private buildRecentProseTail(branchId: string): string {
+    const lineage = this.ctx.canon.getChapterLineage(branchId);
+    if (lineage.length === 0) return '';
+    const recentTwo = lineage.slice(-2);
+    const joined = recentTwo
+      .map((ch) => `【${ch.title}】\n${ch.content}`)
+      .join('\n\n');
+    return joined.slice(-1800);
+  }
+
+  /**
+   * Executes v3.0 Cold Path asynchronously (AsyncScribe + Volume Compaction + AdaptiveDispatcher + LookAhead).
+   */
+  private async executeV3ColdPath(params: {
+    project: StoryProject;
+    branchId: string;
+    chapter: ChapterNode;
+    scheduleLookAhead: boolean;
+    signal?: AbortSignal;
+  }): Promise<ChapterNode> {
+    const { project, branchId, chapter, scheduleLookAhead, signal } = params;
+    const baseWorkspace = chapter.worldSnapshot.workspace;
+    if (!baseWorkspace) return chapter;
+
+    const scribeRes = await this.ctx.asyncScribe.processChapter({
+      workspace: baseWorkspace,
+      chapterNumber: chapter.chapterNumber,
+      chapterTitle: chapter.title,
+      chapterContent: chapter.content,
+      signal,
+    });
+
+    const dispatchRes = await this.ctx.adaptiveDispatcher.maybeUpdateWhisper({
+      bookTitle: project.title,
+      workspace: scribeRes.workspace,
+      compactionTriggered: scribeRes.compactionTriggered,
+      signal,
+    });
+
+    chapter.worldSnapshot.workspace = dispatchRes.workspace;
+    chapter.worldSnapshot.recentSummary = dispatchRes.workspace.recentSummaries
+      .map((s) => `第${s.chapterNumber}章：${s.summary}`)
+      .join('\n');
+    chapter.cliffhangerHook = scribeRes.cliffhangerHook;
+    chapter.compactionTriggered = scribeRes.compactionTriggered;
+    chapter.dispatcherTriggered = dispatchRes.triggered;
+
+    const mergedSteps = [
+      ...chapter.telemetry.steps,
+      ...scribeRes.telemetrySteps,
+      ...dispatchRes.telemetrySteps,
+    ];
+    chapter.telemetry = aggregateTelemetry(mergedSteps, 0);
+
+    // Only persist back if this chapter is already stored in `chapters` (not during preproduced buffer!)
+    if (this.ctx.canon.getChapter(chapter.id)) {
+      this.ctx.canon.updateChapter(chapter);
+      if (scribeRes.compactionTriggered) {
+        this.ctx.canon.appendEvent(
+          project.id,
+          branchId,
+          chapter.chapterNumber,
+          'VOLUME_COMPACTED',
+          {
+            chapterId: chapter.id,
+            milestonesLength: dispatchRes.workspace.volumeMilestonesMd.length,
+            remainingSummaries: dispatchRes.workspace.recentSummaries.length,
+          },
+        );
+      }
+      if (scheduleLookAhead) {
+        this.triggerLookAhead(project.id, branchId, chapter);
+      }
+    }
+
+    return chapter;
+  }
+
+  /**
+   * Produces a v3 `webnovel-flow` chapter in hot-path (single strong-model SSE stream, ZERO rewrite loops)
+   * and either awaits or detaches the background cold path.
+   */
+  private async runV3MinimalPipeline(params: {
+    project: StoryProject;
+    branchId: string;
+    baseSnapshot: WorldSnapshot;
+    parentChapterId: string | null;
+    nextChapterNumber: number;
+    recentProseTail: string;
+    callbacks?: ModelStreamCallbacks;
+    signal?: AbortSignal;
+    runColdPathInline: boolean;
+  }): Promise<ChapterNode> {
+    const {
+      project,
+      branchId,
+      baseSnapshot,
+      parentChapterId,
+      nextChapterNumber,
+      recentProseTail,
+      callbacks,
+      signal,
+      runColdPathInline,
+    } = params;
+
+    const workspace: StoryWorkspaceSnapshot = baseSnapshot.workspace
+      ? structuredClone(baseSnapshot.workspace)
+      : {
+          version: 3,
+          soulMd: project.storyBible?.emotionalSpine || project.logline || project.title,
+          codex: [],
+          volumeMilestonesMd: '',
+          recentSummaries: [],
+          whisperMd: '',
+          pendingReaderNotes: [],
+        };
+
+    const written = await this.ctx.directStreamWriter.writeChapterStream({
+      project,
+      workspace,
+      nextChapterNumber,
+      recentProseTail,
+      callbacks,
+      signal,
+    });
+
+    const nextSnapshot = structuredClone(baseSnapshot);
+    nextSnapshot.chapterNumber = nextChapterNumber;
+    nextSnapshot.schemaVersion = 3;
+    nextSnapshot.workspace = workspace;
+
+    const chapter: ChapterNode = {
+      id: `ch_${crypto.randomUUID().slice(0, 8)}`,
+      projectId: project.id,
+      branchId,
+      parentChapterId,
+      chapterNumber: nextChapterNumber,
+      title: written.title,
+      content: written.content,
+      wordCount: written.content.replace(/\s+/g, '').length,
+      cliffhangerHook: '',
+      directorBeatSummary: '',
+      screenwriterNotes: [],
+      rehearsalTurns: [],
+      secretDiaries: [], // ZERO automatic actor whispers in default webnovel-flow!
+      criticReport: {
+        passed: true,
+        score: 5,
+        blacklistHits: [],
+        continuityIssues: [],
+        feedback: 'webnovel-flow 单次直出',
+        attempt: 1,
+      },
+      worldSnapshot: nextSnapshot,
+      telemetry: aggregateTelemetry([written.telemetry], 0),
+      isPreproduced: false,
+      pipelineVersion: 'v3',
+      codexActivatedIds: written.activatedCodexIds,
+      compactionTriggered: false,
+      dispatcherTriggered: false,
+      streamed: true,
+      createdAt: new Date().toISOString(),
+    };
+
+    if (runColdPathInline) {
+      await this.executeV3ColdPath({
+        project,
+        branchId,
+        chapter,
+        scheduleLookAhead: false,
+        signal,
+      });
+    }
+
+    return chapter;
+  }
+
+  /**
+   * First-class streaming chapter production for SSE endpoints and programmatic callers.
+   * - Instant hit if LookAhead preproduced chapter is ready (emits content smoothly via `onToken`).
+   * - Otherwise runs `webnovel-flow` hot-path single-shot SSE stream and launches cold-path async!
+   */
+  async produceNextChapterStream(
+    projectId: string,
+    options?: {
+      branchId?: string;
+      callbacks?: ModelStreamCallbacks;
+      signal?: AbortSignal;
+      awaitColdPath?: boolean;
+    },
+  ): Promise<ChapterNode> {
+    const project = this.ctx.canon.getProject(projectId);
+    if (!project) throw new Error(`项目不存在: ${projectId}`);
+
+    const targetBranchId = options?.branchId || project.activeBranchId;
+    const branch = this.ctx.canon.getBranch(targetBranchId);
+    if (!branch) throw new Error(`分支不存在: ${targetBranchId}`);
+
+    // Ensure any previous chapter's background scribe has finished before reading active snapshot
+    await this.waitForColdPath(projectId, targetBranchId);
+
+    const lineage = this.ctx.canon.getChapterLineage(targetBranchId);
+    const parentChapter = lineage[lineage.length - 1] ?? null;
+    const parentChapterId = parentChapter?.id ?? null;
+    const nextChapterNumber = (parentChapter?.chapterNumber ?? 0) + 1;
+
+    // 1. Check Look-Ahead Pre-Production buffer for instant page turn!
+    let preproduced: ChapterNode | null = null;
+    if (parentChapterId) {
+      preproduced = this.ctx.lookAhead.claimReadyChapter(projectId, targetBranchId, parentChapterId);
+    }
+
+    if (preproduced) {
+      if (options?.callbacks?.onToken) {
+        const fullMd = `# ${preproduced.title}\n\n${preproduced.content}`;
+        options.callbacks.onToken(fullMd);
+      }
+      this.ctx.canon.appendChapter(preproduced);
+      project.updatedAt = new Date().toISOString();
+      this.ctx.canon.updateProject(project);
+      this.triggerLookAhead(projectId, targetBranchId, preproduced);
+      return preproduced;
+    }
+
+    const baseSnapshot = this.ctx.canon.getActiveSnapshot(projectId, targetBranchId);
+
+    // 2. v3 `webnovel-flow` hot-path + async cold-path
+    if (this.isV3WorkspaceProject(project, baseSnapshot)) {
+      const recentProseTail = this.buildRecentProseTail(targetBranchId);
+      const chapter = await this.runV3MinimalPipeline({
+        project,
+        branchId: targetBranchId,
+        baseSnapshot,
+        parentChapterId,
+        nextChapterNumber,
+        recentProseTail,
+        callbacks: options?.callbacks,
+        signal: options?.signal,
+        runColdPathInline: false,
+      });
+
+      this.ctx.canon.appendChapter(chapter);
+      project.updatedAt = new Date().toISOString();
+      this.ctx.canon.updateProject(project);
+
+      const key = this.coldPathKey(projectId, targetBranchId);
+      const coldTask = this.executeV3ColdPath({
+        project,
+        branchId: targetBranchId,
+        chapter,
+        scheduleLookAhead: true,
+      })
+        .then(() => undefined)
+        .catch((err) => {
+          console.error('[NovelHarness v3 ColdPath Error]', err);
+        })
+        .finally(() => {
+          if (this.inFlightColdPaths.get(key) === coldTask) {
+            this.inFlightColdPaths.delete(key);
+          }
+        });
+
+      this.inFlightColdPaths.set(key, coldTask);
+
+      if (options?.awaitColdPath) {
+        await coldTask;
+        return this.ctx.canon.getChapter(chapter.id) ?? chapter;
+      }
+
+      return chapter;
+    }
+
+    // 3. Legacy v1/v2 compatibility path
+    const previousChapterTail = parentChapter?.content
+      ? parentChapter.content.slice(-1000)
+      : undefined;
+    const chapter = await this.runCrewPipeline({
+      project,
+      branchId: targetBranchId,
+      baseSnapshot,
+      parentChapterId,
+      nextChapterNumber,
+      previousChapterTail,
+      signal: options?.signal,
+    });
+
+    if (options?.callbacks?.onToken) {
+      options.callbacks.onToken(`# ${chapter.title}\n\n${chapter.content}`);
+    }
+
+    this.ctx.canon.appendChapter(chapter);
+    project.updatedAt = new Date().toISOString();
+    this.ctx.canon.updateProject(project);
+    this.triggerLookAhead(projectId, targetBranchId, chapter);
+    return chapter;
+  }
+
+  /**
+   * v3.0 Reader Light-Note Gravity Queue (`POST /api/projects/:id/notes`):
+   * Adds a gentle note, invalidates stale LookAhead, immediately refreshes `04_whisper.md` via
+   * `AdaptiveDispatcher`, and reschedules background LookAhead.
+   */
+  async submitReaderNote(params: {
+    projectId: string;
+    branchId?: string;
+    note: string;
+    selectedExcerpt?: string;
+  }): Promise<{ workspace: StoryWorkspaceSnapshot; detail: ProjectDetailResponse }> {
+    const project = this.ctx.canon.getProject(params.projectId);
+    if (!project) throw new Error(`项目不存在: ${params.projectId}`);
+    const branchId = params.branchId || project.activeBranchId;
+
+    await this.waitForColdPath(params.projectId, branchId);
+
+    const activeSnap = this.ctx.canon.getActiveSnapshot(params.projectId, branchId);
+    const readerNote: PendingReaderNote = {
+      id: `note_${crypto.randomUUID().slice(0, 8)}`,
+      note: params.note.trim(),
+      selectedExcerpt: params.selectedExcerpt?.trim() || undefined,
+      createdAtChapter: activeSnap.chapterNumber,
+      status: 'active',
+    };
+
+    const { revision, workspace } = this.ctx.canon.addReaderNote(
+      params.projectId,
+      branchId,
+      readerNote,
+    );
+    this.ctx.lookAhead.invalidate(params.projectId, branchId, revision);
+
+    const dispatched = await this.ctx.adaptiveDispatcher.maybeUpdateWhisper({
+      bookTitle: project.title,
+      workspace,
+      compactionTriggered: false,
+    });
+
+    const saved = this.ctx.canon.saveWorkspaceOverride(
+      params.projectId,
+      branchId,
+      dispatched.workspace,
+      'reader_note_dispatch',
+    );
+    this.ctx.lookAhead.invalidate(params.projectId, branchId, saved.revision);
+
+    const lineage = this.ctx.canon.getChapterLineage(branchId);
+    if (lineage.length > 0) {
+      this.triggerLookAhead(params.projectId, branchId, lineage[lineage.length - 1]);
+    }
+
+    return {
+      workspace: dispatched.workspace,
+      detail: this.getProjectDetailForPresentation(params.projectId, 'reader'),
+    };
+  }
+
+  /**
+   * Root Mode Only: reads the active branch's 4-file StoryWorkspaceSnapshot.
+   */
+  async getBranchWorkspace(
+    projectId: string,
+    branchId?: string,
+  ): Promise<{ branchId: string; workspace: StoryWorkspaceSnapshot }> {
+    const project = this.ctx.canon.getProject(projectId);
+    if (!project) throw new Error(`项目不存在: ${projectId}`);
+    const targetBranchId = branchId || project.activeBranchId;
+    await this.waitForColdPath(projectId, targetBranchId);
+
+    const snap = this.ctx.canon.getActiveSnapshot(projectId, targetBranchId);
+    const workspace: StoryWorkspaceSnapshot = snap.workspace
+      ? structuredClone(snap.workspace)
+      : {
+          version: 3,
+          soulMd: project.storyBible?.emotionalSpine || project.logline || project.title,
+          codex: snap.characters.map((c) => ({
+            id: c.id,
+            category: 'character',
+            title: c.name,
+            aliases: [],
+            summary: `${c.archetype}；地点：${c.location}；状态：${c.aliveStatus}`,
+            alwaysActive: c.role === 'protagonist',
+            status: c.aliveStatus === 'dead' ? 'deceased' : 'active',
+            introducedChapter: 0,
+            lastMentionedChapter: snap.chapterNumber,
+          })),
+          volumeMilestonesMd: '',
+          recentSummaries: snap.recentSummary
+            ? [{ chapterNumber: snap.chapterNumber, title: '前情', summary: snap.recentSummary }]
+            : [],
+          whisperMd: '',
+          pendingReaderNotes: [],
+        };
+
+    return { branchId: targetBranchId, workspace };
+  }
+
+  /**
+   * Root Mode Only: saves edits to `01_soul.md`, `02_codex`, `03_timeline`, or `04_whisper.md`
+   * strictly isolated to the target branch without ever mutating parent branches!
+   */
+  async updateBranchWorkspace(params: {
+    projectId: string;
+    branchId?: string;
+    patch: Partial<StoryWorkspaceSnapshot>;
+  }): Promise<{ branchId: string; workspace: StoryWorkspaceSnapshot; revision: number }> {
+    const project = this.ctx.canon.getProject(params.projectId);
+    if (!project) throw new Error(`项目不存在: ${params.projectId}`);
+    const targetBranchId = params.branchId || project.activeBranchId;
+    await this.waitForColdPath(params.projectId, targetBranchId);
+
+    const { workspace: current } = await this.getBranchWorkspace(params.projectId, targetBranchId);
+    const nextWorkspace: StoryWorkspaceSnapshot = {
+      ...current,
+      ...params.patch,
+      version: 3,
+      codex: params.patch.codex ?? current.codex,
+      recentSummaries: params.patch.recentSummaries ?? current.recentSummaries,
+      pendingReaderNotes: params.patch.pendingReaderNotes ?? current.pendingReaderNotes,
+    };
+
+    const { revision } = this.ctx.canon.saveWorkspaceOverride(
+      params.projectId,
+      targetBranchId,
+      nextWorkspace,
+      'root_manual_edit',
+    );
+    this.ctx.lookAhead.invalidate(params.projectId, targetBranchId, revision);
+
+    const lineage = this.ctx.canon.getChapterLineage(targetBranchId);
+    if (lineage.length > 0) {
+      this.triggerLookAhead(params.projectId, targetBranchId, lineage[lineage.length - 1]);
+    }
+
+    return { branchId: targetBranchId, workspace: nextWorkspace, revision };
+  }
+
+  /**
+   * Root Mode Only (`ext-offstage-actor`): explicitly generates & caches on-demand character whispers.
+   * NEVER invoked during default chapter writing!
+   */
+  async generateOnDemandActorWhisper(params: {
+    projectId: string;
+    chapterId: string;
+    signal?: AbortSignal;
+  }): Promise<{ diaries: CharacterSecretDiary[]; fromCache: boolean; telemetrySteps: StepTelemetry[] }> {
+    const project = this.ctx.canon.getProject(params.projectId);
+    if (!project) throw new Error(`项目不存在: ${params.projectId}`);
+
+    const chapter = this.ctx.canon.getChapter(params.chapterId);
+    if (!chapter || chapter.projectId !== params.projectId) {
+      throw new Error(`章节不存在: ${params.chapterId}`);
+    }
+
+    await this.waitForColdPath(params.projectId, chapter.branchId);
+    const freshChapter = this.ctx.canon.getChapter(params.chapterId) ?? chapter;
+
+    const result = await this.ctx.offstageActor.generateForChapter({
+      chapter: freshChapter,
+      snapshot: freshChapter.worldSnapshot,
+      signal: params.signal,
+    });
+
+    if (!result.fromCache && result.diaries.length > 0) {
+      freshChapter.secretDiaries = result.diaries;
+      this.ctx.canon.updateChapter(freshChapter);
+      this.ctx.canon.appendEvent(
+        params.projectId,
+        freshChapter.branchId,
+        freshChapter.chapterNumber,
+        'ACTOR_WHISPER_GENERATED',
+        {
+          chapterId: freshChapter.id,
+          actors: result.diaries.map((d) => d.actorName),
+        },
+      );
+    }
+
+    return result;
+  }
+
+  /**
+   * Presentation Boundary Contract:
+   * - `mode === 'reader'` (default): 100% pure reading DTO, physically stripping all backstage
+   *   manuscripts, Codex dumps, telemetry steps, critic scores, rehearsal turns, and actor whispers!
+   * - `mode === 'root'`: full observability & Author's Notebook access.
+   */
+  getProjectDetailForPresentation(
+    projectId: string,
+    mode: PresentationMode = 'reader',
+  ): ProjectDetailResponse {
+    const full = this.getProjectDetail(projectId);
+    if (mode === 'root') {
+      return { ...full, presentationMode: 'root' };
+    }
+
+    const sanitizedProject: StoryProject = {
+      ...full.project,
+      dnaCard: undefined,
+      storyBible: undefined,
+    };
+
+    const sanitizedSnapshot: WorldSnapshot = {
+      ...full.activeSnapshot,
+      worldRules: [],
+      characters: [],
+      secrets: [],
+      foreshadowing: [],
+      futureBeats: [],
+      pendingDirectives: [],
+      powerScaleRules: undefined,
+      livingAnchors: undefined,
+      unpaidDebts: undefined,
+      miniArc: undefined,
+      workspace: undefined,
+      recentSummary: '',
+    };
+
+    const sanitizedChapters: ChapterNode[] = full.chapters.map((ch) => ({
+      ...ch,
+      cliffhangerHook: '',
+      directorBeatSummary: '',
+      screenwriterNotes: [],
+      rehearsalTurns: [],
+      secretDiaries: [],
+      stickyNote: undefined,
+      editorSummary: undefined,
+      rawDraftWordCount: undefined,
+      codexActivatedIds: undefined,
+      compactionTriggered: undefined,
+      dispatcherTriggered: undefined,
+      criticReport: {
+        passed: true,
+        score: 0,
+        blacklistHits: [],
+        continuityIssues: [],
+        feedback: '',
+        attempt: 1,
+      },
+      worldSnapshot: sanitizedSnapshot,
+      telemetry: {
+        totalLatencyMs: 0,
+        totalInputTokensEst: 0,
+        totalOutputTokensEst: 0,
+        prefixCacheHitRate: 0,
+        totalCostCnyEst: 0,
+        ngRetries: 0,
+        steps: [],
+      },
+    }));
+
+    return {
+      presentationMode: 'reader',
+      project: sanitizedProject,
+      branches: full.branches,
+      chapters: sanitizedChapters,
+      activeSnapshot: sanitizedSnapshot,
+      lookAhead: full.lookAhead,
+      recentEvents: [],
+    };
   }
 
   async decodeBookDna(
@@ -585,51 +1271,14 @@ export class StoryCrewOrchestrator extends Service {
   /**
    * Produces the next chapter for a branch:
    * - Instant hit (< 50ms) if Look-Ahead pre-production already finished for current revision!
-   * - Otherwise executes the full 6-plugin pipeline and triggers Look-Ahead for Chapter N+2.
+   * - Automatically uses v3 `webnovel-flow` (awaiting cold path for deterministic callers) for v3 projects,
+   *   and preserves legacy v1/v2 pipeline for backward compatibility.
    */
   async produceNextChapter(projectId: string, branchId?: string): Promise<ChapterNode> {
-    const project = this.ctx.canon.getProject(projectId);
-    if (!project) throw new Error(`项目不存在: ${projectId}`);
-
-    const targetBranchId = branchId || project.activeBranchId;
-    const branch = this.ctx.canon.getBranch(targetBranchId);
-    if (!branch) throw new Error(`分支不存在: ${targetBranchId}`);
-
-    const lineage = this.ctx.canon.getChapterLineage(targetBranchId);
-    const parentChapter = lineage[lineage.length - 1] ?? null;
-    const parentChapterId = parentChapter?.id ?? null;
-    const nextChapterNumber = (parentChapter?.chapterNumber ?? 0) + 1;
-
-    // 1. Check Look-Ahead Pre-Production buffer for instant page turn!
-    let chapter: ChapterNode | null = null;
-    if (parentChapterId) {
-      chapter = this.ctx.lookAhead.claimReadyChapter(projectId, targetBranchId, parentChapterId);
-    }
-
-    // 2. Cache miss -> run Writer-Mind v2 crew pipeline synchronously (passing verbatim last 1000 chars of parent chapter!)
-    if (!chapter) {
-      const baseSnapshot = this.ctx.canon.getActiveSnapshot(projectId, targetBranchId);
-      const previousChapterTail = parentChapter?.content
-        ? parentChapter.content.slice(-1000)
-        : undefined;
-      chapter = await this.runCrewPipeline({
-        project,
-        branchId: targetBranchId,
-        baseSnapshot,
-        parentChapterId,
-        nextChapterNumber,
-        previousChapterTail,
-      });
-    }
-
-    this.ctx.canon.appendChapter(chapter);
-    project.updatedAt = new Date().toISOString();
-    this.ctx.canon.updateProject(project);
-
-    // 3. Kick off silent Look-Ahead Pre-Production for Chapter N+1!
-    this.triggerLookAhead(projectId, targetBranchId, chapter);
-
-    return chapter;
+    return this.produceNextChapterStream(projectId, {
+      branchId,
+      awaitColdPath: true,
+    });
   }
 
   triggerLookAhead(projectId: string, branchId: string, latestChapter: ChapterNode): void {
@@ -645,6 +1294,18 @@ export class StoryCrewOrchestrator extends Service {
         const proj = this.ctx.canon.getProject(projectId);
         if (!proj) throw new Error('项目不存在');
         const snap = this.ctx.canon.getActiveSnapshot(projectId, branchId);
+        if (this.isV3WorkspaceProject(proj, snap)) {
+          return this.runV3MinimalPipeline({
+            project: proj,
+            branchId,
+            baseSnapshot: snap,
+            parentChapterId: latestChapter.id,
+            nextChapterNumber: latestChapter.chapterNumber + 1,
+            recentProseTail: this.buildRecentProseTail(branchId),
+            signal,
+            runColdPathInline: true,
+          });
+        }
         return this.runCrewPipeline({
           project: proj,
           branchId,
@@ -739,6 +1400,8 @@ export class StoryCrewOrchestrator extends Service {
   }): Promise<{ branch: StoryBranch; detail: ProjectDetailResponse }> {
     const project = this.ctx.canon.getProject(params.projectId);
     if (!project) throw new Error(`项目不存在: ${params.projectId}`);
+
+    await this.waitForColdPath(params.projectId, project.activeBranchId);
 
     const branch = this.ctx.canon.forkBranch({
       projectId: params.projectId,
@@ -857,18 +1520,34 @@ export const storyCrewBundlePlugin = {
   name: 'story-crew-bundle',
   inject: ['canon', 'modelRouter', 'lookAhead', 'pluginRegistry'] as const,
   async apply(ctx: Context): Promise<void> {
+    // v3.0 Minimalist Harness + Frontstage Empathy Intake plugins
+    await ctx.plugin(empathyIntakePlugin);
+    await ctx.plugin(contextAssemblerPlugin);
+    await ctx.plugin(directStreamWriterPlugin);
+    await ctx.plugin(asyncScribePlugin);
+    await ctx.plugin(adaptiveDispatcherPlugin);
+    await ctx.plugin(offstageActorPlugin);
+
+    // Backward-compatible v1/v2 plugins (for legacy projects & profiles)
     await ctx.plugin(primingAssistantPlugin);
     await ctx.plugin(dnaDecoderPlugin);
     await ctx.plugin(directorPlugin);
     await ctx.plugin(screenwriterPlugin);
     await ctx.plugin(actorSandboxPlugin);
     await ctx.plugin(proseAndCriticPlugins);
+
     await ctx.plugin({
       name: 'story-crew-orchestrator',
       inject: [
         'canon',
         'modelRouter',
         'lookAhead',
+        'empathyIntake',
+        'contextAssembler',
+        'directStreamWriter',
+        'asyncScribe',
+        'adaptiveDispatcher',
+        'offstageActor',
         'primingAssistant',
         'dnaDecoder',
         'director',

@@ -25,6 +25,11 @@ export interface ModelInvocationResult {
   telemetry: StepTelemetry;
 }
 
+export interface ModelStreamCallbacks {
+  onToken?: (chunk: string) => void;
+  onStatus?: (status: string) => void;
+}
+
 export interface ProviderTestResult {
   ok: boolean;
   providerId: string;
@@ -209,6 +214,185 @@ export async function invokeOpenAICompat(
   }
 
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+/**
+ * True SSE streaming client for OpenAI-compatible APIs (DeepSeek first-class citizen).
+ * Emits tokens incrementally via `callbacks.onToken` while capturing exact `prompt_cache_hit_tokens`
+ * and token usage from the final SSE usage chunk. Supports AbortSignal cancellation cleanly.
+ */
+export async function invokeOpenAICompatStream(
+  provider: ProviderEndpointConfig,
+  model: string,
+  req: ModelInvocationRequest,
+  cacheTracker: PrefixCacheTracker,
+  callbacks?: ModelStreamCallbacks,
+): Promise<ModelInvocationResult> {
+  const startedAt = Date.now();
+  const baseUrl = (provider.baseUrl || '').replace(/\/+$/, '');
+  if (!baseUrl) {
+    throw new Error(`Provider "${provider.name}" 缺少 Base URL 配置`);
+  }
+  if (!provider.apiKey && !baseUrl.includes('localhost') && !baseUrl.includes('127.0.0.1')) {
+    throw new Error(`Provider "${provider.name}" 尚未填写 API Key，请在 Root 模式「引擎控制台」配置或切回演示模式`);
+  }
+
+  const cacheHit = cacheTracker.checkAndRecord(req.stablePrefixPrompt, req.enablePrefixCache);
+  const url = `${baseUrl}/chat/completions`;
+
+  const attemptStream = async (includeUsage: boolean): Promise<ModelInvocationResult> => {
+    const body: Record<string, unknown> = {
+      model,
+      temperature: req.temperature,
+      max_tokens: req.maxTokens ?? 4200,
+      stream: true,
+      messages: [
+        { role: 'system', content: req.stablePrefixPrompt },
+        { role: 'user', content: req.dynamicUserPrompt },
+      ],
+    };
+    if (includeUsage) {
+      body.stream_options = { include_usage: true };
+    }
+    if (req.jsonMode) {
+      body.response_format = { type: 'json_object' };
+    }
+
+    const controller = new AbortController();
+    let idleTimer = setTimeout(() => controller.abort(), 120_000);
+    const resetIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => controller.abort(), 90_000);
+    };
+    const onExternalAbort = () => controller.abort();
+    req.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        const err = new Error(`HTTP ${res.status}: ${errText.slice(0, 260)}`);
+        (err as Error & { status?: number }).status = res.status;
+        throw err;
+      }
+
+      if (!res.body) {
+        throw new Error(`模型 "${model}" 流式响应体为空（plugin=${req.pluginId}）`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let fullText = '';
+      let usage: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        prompt_cache_hit_tokens?: number;
+      } | undefined;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        resetIdle();
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || !line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+
+          try {
+            const parsed = JSON.parse(payload) as {
+              choices?: Array<{ delta?: { content?: string | null } }>;
+              usage?: {
+                prompt_tokens?: number;
+                completion_tokens?: number;
+                prompt_cache_hit_tokens?: number;
+              };
+            };
+            const delta = parsed.choices?.[0]?.delta?.content;
+            if (typeof delta === 'string' && delta.length > 0) {
+              fullText += delta;
+              callbacks?.onToken?.(delta);
+            }
+            if (parsed.usage) {
+              usage = parsed.usage;
+            }
+          } catch {
+            // Ignore malformed SSE comment/keepalive frames cleanly
+          }
+        }
+      }
+
+      const trimmed = fullText.trim();
+      if (!trimmed) {
+        throw new Error(`模型 "${model}" 流式返回为空（plugin=${req.pluginId}）`);
+      }
+
+      const inputTokens =
+        usage?.prompt_tokens ?? estimateTokens(req.stablePrefixPrompt + req.dynamicUserPrompt);
+      const outputTokens = usage?.completion_tokens ?? estimateTokens(trimmed);
+      const actualCacheHitTokens =
+        typeof usage?.prompt_cache_hit_tokens === 'number'
+          ? usage.prompt_cache_hit_tokens
+          : undefined;
+      const actualCacheHit =
+        typeof actualCacheHitTokens === 'number' ? actualCacheHitTokens > 0 : cacheHit;
+
+      return {
+        usedStandIn: false,
+        text: trimmed,
+        telemetry: {
+          pluginId: req.pluginId,
+          role: req.role,
+          providerType: 'openai_compat',
+          model,
+          latencyMs: Date.now() - startedAt,
+          inputTokensEst: inputTokens,
+          outputTokensEst: outputTokens,
+          prefixCacheHitEst: actualCacheHit,
+          actualCacheHitTokens,
+          costCnyEst: estimateCostCny(
+            'openai_compat',
+            inputTokens,
+            outputTokens,
+            actualCacheHit,
+            actualCacheHitTokens,
+          ),
+        },
+      };
+    } finally {
+      clearTimeout(idleTimer);
+      req.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  try {
+    return await attemptStream(true);
+  } catch (err) {
+    if (req.signal?.aborted) throw err;
+    const status = (err as Error & { status?: number })?.status;
+    const msg = err instanceof Error ? err.message : String(err);
+    // Fallback cleanly if an OpenAI-compatible gateway rejects `stream_options`
+    if ((status === 400 || status === 422) && msg.toLowerCase().includes('stream_options')) {
+      return attemptStream(false);
+    }
+    throw err;
+  }
 }
 
 /**

@@ -18,6 +18,14 @@ export class PluginRegistryService extends Service {
   private seedExtensionSlots(): void {
     const slots: RegisteredPluginInfo[] = [
       {
+        id: 'ext-literary-polish',
+        name: '文学精修与推理核验插槽',
+        version: 'slot-v3',
+        category: 'extension',
+        description: '默认休眠扩展位：未来拓展严肃文学、短篇精修或推理悬疑逻辑核验时按需挂载。',
+        status: 'extension_slot',
+      },
+      {
         id: 'ext-illustrator',
         name: '章节插画 / 角色立绘插槽',
         version: 'slot-v1',

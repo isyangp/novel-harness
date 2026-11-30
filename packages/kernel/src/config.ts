@@ -6,25 +6,31 @@ import type {
 } from '@novel-harness/contracts';
 
 export const ALL_CREW_ROLES: CrewRole[] = [
+  'empathy_intake',
+  'prose_renderer',
+  'async_scribe',
+  'adaptive_dispatcher',
+  'actor_sandbox',
   'dna_decoder',
   'priming_assistant',
   'director',
   'screenwriter',
-  'actor_sandbox',
   'canon_steward',
-  'prose_renderer',
   'critic_linter',
 ];
 
 export const CREW_ROLE_LABELS: Record<CrewRole, { title: string; tier: 'creative' | 'fast'; desc: string }> = {
-  dna_decoder: { title: '书魂策划师', tier: 'creative', desc: '提炼前台极简书魂引子与后台故事/情感/世界构想骨架' },
-  priming_assistant: { title: '备戏策划 / 导演助理', tier: 'creative', desc: '动态为演员与主笔准备候场默戏切片、全息活人档案与原声台词标本' },
-  director: { title: '作家大脑总编 / 总导演', tier: 'creative', desc: '三版试片策划与双轨波浪轻定调（半页纸便利贴 + 按需排练开关）' },
-  screenwriter: { title: '编剧与账本统筹', tier: 'fast', desc: '扫描伏笔、情感锚点、未清偿债务与空投名场面' },
-  actor_sandbox: { title: '演员隔离排练室', tier: 'creative', desc: '按需触发强信息差对戏排练，并生成角色隐藏内心花絮' },
-  canon_steward: { title: '场务 / 三维账本官', tier: 'fast', desc: '全章状态机提取（战力规则/情感锚点/未清偿债/道具伤势）与防崩校验' },
-  prose_renderer: { title: '主笔（整章沉浸直出）', tier: 'creative', desc: '解除 JSON 束缚，携原文浸润前缀与上章尾段一气呵成写完整章' },
-  critic_linter: { title: '毒舌去油编辑', tier: 'creative', desc: '独立去油减法精修（杀文学腔/段末总结/塑料台词）+ 黑名单体检指标' },
+  empathy_intake: { title: '前段共情采风师', tier: 'creative', desc: '1~2 步原味切片投射式采风，克制转译为 01_soul.md 与扉页引子' },
+  prose_renderer: { title: '主笔（单次流式直出）', tier: 'creative', desc: '热路径单次 SSE 流式直出整章正文，零循环删改与文风围墙' },
+  async_scribe: { title: '后台笔记秘书 & 卷志折叠', tier: 'fast', desc: '冷路径自由增量登记 NPC 与世界养成，满 6 章自动执行 Codex 式卷志折叠' },
+  adaptive_dispatcher: { title: '克制按需调度专家', tier: 'fast', desc: '90% 常规章零调用；仅在轻纸条、换卷或节奏失衡时写 0~4 行贴底轻耳语' },
+  actor_sandbox: { title: '按需角色心声 / 暗线推演', tier: 'creative', desc: '默认休眠零消耗；仅 Root 点击「角色心声」时物理隔离实时生成' },
+  dna_decoder: { title: '书魂策划师（兼容 v2）', tier: 'creative', desc: '兼容 v1/v2 接口的书魂建组模块' },
+  priming_assistant: { title: '备戏助理（兼容 v2）', tier: 'creative', desc: '兼容 v2 Profile 的动态备戏模块' },
+  director: { title: '总导演（兼容 v2）', tier: 'creative', desc: '兼容 v1/v2 试片与轻定调模块' },
+  screenwriter: { title: '编剧统筹（兼容 v2）', tier: 'fast', desc: '兼容 v1/v2 伏笔扫描模块' },
+  canon_steward: { title: '场务状态官（兼容 v2）', tier: 'fast', desc: '兼容 v1/v2 状态机提取模块' },
+  critic_linter: { title: '精修编辑（文学扩展）', tier: 'creative', desc: '仅在 literary-polish / legacy-v2 Profile 下启用' },
 };
 
 export function createDefaultProviders(): ProviderEndpointConfig[] {
@@ -79,13 +85,16 @@ export function createDefaultProviders(): ProviderEndpointConfig[] {
 
 export function createDefaultRoleRoutes(providerId = 'standin', model = 'standin-director-v1'): Record<CrewRole, RoleModelRoute> {
   return {
+    empathy_intake: { role: 'empathy_intake', providerId, model, temperature: 0.75, enablePrefixCache: true },
+    prose_renderer: { role: 'prose_renderer', providerId, model, temperature: 0.9, enablePrefixCache: true },
+    async_scribe: { role: 'async_scribe', providerId, model, temperature: 0.2, enablePrefixCache: true },
+    adaptive_dispatcher: { role: 'adaptive_dispatcher', providerId, model, temperature: 0.4, enablePrefixCache: true },
+    actor_sandbox: { role: 'actor_sandbox', providerId, model, temperature: 0.85, enablePrefixCache: true },
     dna_decoder: { role: 'dna_decoder', providerId, model, temperature: 0.7, enablePrefixCache: true },
     priming_assistant: { role: 'priming_assistant', providerId, model, temperature: 0.75, enablePrefixCache: true },
     director: { role: 'director', providerId, model, temperature: 0.65, enablePrefixCache: true },
     screenwriter: { role: 'screenwriter', providerId, model, temperature: 0.4, enablePrefixCache: true },
-    actor_sandbox: { role: 'actor_sandbox', providerId, model, temperature: 0.85, enablePrefixCache: true },
     canon_steward: { role: 'canon_steward', providerId, model, temperature: 0.2, enablePrefixCache: true },
-    prose_renderer: { role: 'prose_renderer', providerId, model, temperature: 0.88, enablePrefixCache: true },
     critic_linter: { role: 'critic_linter', providerId, model, temperature: 0.35, enablePrefixCache: true },
   };
 }
@@ -93,7 +102,8 @@ export function createDefaultRoleRoutes(providerId = 'standin', model = 'standin
 export function createDefaultHarnessConfig(): HarnessRuntimeConfig {
   return {
     activeMode: 'standin',
-    pipelineVersion: 'v2',
+    pipelineVersion: 'v3',
+    activeProfile: 'webnovel-flow',
     providers: createDefaultProviders(),
     roleRoutes: createDefaultRoleRoutes('standin', 'standin-director-v1'),
     maxNgRetries: 2,

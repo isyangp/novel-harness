@@ -14,6 +14,7 @@ export {
   type CustomModelInvoker,
   type ModelInvocationRequest,
   type ModelInvocationResult,
+  type ModelStreamCallbacks,
   type ProviderTestResult,
 } from './providers.js';
 export { PluginRegistryService } from './registry.js';
