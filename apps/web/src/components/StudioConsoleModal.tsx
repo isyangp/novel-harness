@@ -193,7 +193,7 @@ export const StudioConsoleModal: React.FC<Props> = ({
       }}
     >
       <div
-        className="modal-panel"
+        className="modal-panel studio-console-panel"
         role="dialog"
         aria-modal="true"
         aria-label={mode === 'models' ? '模型接入设置' : '引擎高级设置'}
@@ -206,100 +206,100 @@ export const StudioConsoleModal: React.FC<Props> = ({
         }}
       >
         <div className="panel-head">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <div>
+          <div className="studio-panel-heading">
+            <div className="studio-panel-title-row">
               <h3 className="panel-title">
                 {mode === 'models' ? '模型接入' : '引擎高级设置'}
               </h3>
-              <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
-                {mode === 'models'
-                  ? '保持极简配置，支持 DeepSeek、OpenAI、Google Gemini 及兼容端点'
-                  : '仅高级模式可见 · Profile 路由、预拍控制与内核插件遥测'}
-              </div>
-            </div>
-
-            {mode === 'models' && (
-              <div
-                ref={helpWrapRef}
-                className="help-tip-wrap"
-                onMouseEnter={() => setHelpOpen(true)}
-                onMouseLeave={() => {
-                  if (!helpPinned) setHelpOpen(false);
-                }}
-                onFocus={() => setHelpOpen(true)}
-                onBlur={(e) => {
-                  if (!helpWrapRef.current?.contains(e.relatedTarget as Node)) {
-                    setHelpOpen(false);
-                    setHelpPinned(false);
-                  }
-                }}
-              >
-                <button
-                  ref={helpBtnRef}
-                  type="button"
-                  className={`help-tip-btn ${isHelpVisible ? 'active' : ''}`}
-                  aria-label="查看 DeepSeek、OpenAI、Google Gemini 填写示例"
-                  aria-expanded={isHelpVisible}
-                  aria-controls="three-giants-examples"
-                  onClick={() => {
-                    const next = !helpPinned;
-                    setHelpPinned(next);
-                    setHelpOpen(next);
+              {mode === 'models' && (
+                <div
+                  ref={helpWrapRef}
+                  className="help-tip-wrap"
+                  onMouseEnter={() => setHelpOpen(true)}
+                  onMouseLeave={() => {
+                    if (!helpPinned) setHelpOpen(false);
+                  }}
+                  onFocus={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget)) setHelpOpen(true);
+                  }}
+                  onBlur={(e) => {
+                    if (!helpWrapRef.current?.contains(e.relatedTarget as Node)) {
+                      setHelpOpen(false);
+                      setHelpPinned(false);
+                    }
                   }}
                 >
-                  <HelpCircle size={15} />
-                  <span>填写示例</span>
-                </button>
-
-                {isHelpVisible && (
-                  <div
-                    id="three-giants-examples"
-                    role="region"
-                    aria-label="御三家接口填写示例"
-                    className="help-tip-popover"
+                  <button
+                    ref={helpBtnRef}
+                    type="button"
+                    className={`help-tip-btn ${isHelpVisible ? 'active' : ''}`}
+                    aria-label="查看 DeepSeek、OpenAI、Google Gemini 填写示例"
+                    aria-expanded={isHelpVisible}
+                    aria-controls="three-giants-examples"
+                    onClick={() => {
+                      const next = !helpPinned;
+                      setHelpPinned(next);
+                      setHelpOpen(next);
+                    }}
                   >
-                    <div className="help-tip-head">
-                      <span>御三家填写示例（OpenAI 兼容格式）</span>
-                      <button
-                        type="button"
-                        className="ghost-btn"
-                        style={{ padding: '2px 6px' }}
-                        aria-label="关闭填写示例"
-                        onClick={() => {
-                          setHelpOpen(false);
-                          setHelpPinned(false);
-                          helpBtnRef.current?.focus();
-                        }}
-                      >
-                        <X size={13} />
-                      </button>
-                    </div>
-                    <div className="help-tip-list">
-                      {THREE_GIANTS_EXAMPLES.map((ex) => (
-                        <div key={ex.vendor} className="help-tip-card">
-                          <div className="help-tip-vendor">{ex.vendor}</div>
-                          <div className="help-tip-row">
-                            <span>Base URL：</span>
-                            <code>{ex.baseUrl}</code>
+                    <HelpCircle size={16} aria-hidden="true" />
+                  </button>
+
+                  {isHelpVisible && (
+                    <div
+                      id="three-giants-examples"
+                      role="region"
+                      aria-label="御三家接口填写示例"
+                      className="help-tip-popover"
+                    >
+                      <div className="help-tip-head">
+                        <span>御三家填写示例（OpenAI 兼容格式）</span>
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          style={{ padding: '2px 6px' }}
+                          aria-label="关闭填写示例"
+                          onClick={() => {
+                            setHelpOpen(false);
+                            setHelpPinned(false);
+                            helpBtnRef.current?.focus();
+                          }}
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                      <div className="help-tip-list">
+                        {THREE_GIANTS_EXAMPLES.map((ex) => (
+                          <div key={ex.vendor} className="help-tip-card">
+                            <div className="help-tip-vendor">{ex.vendor}</div>
+                            <div className="help-tip-row">
+                              <span>Base URL：</span>
+                              <code>{ex.baseUrl}</code>
+                            </div>
+                            <div className="help-tip-row">
+                              <span>默认模型：</span>
+                              <code>{ex.model}</code>
+                            </div>
+                            <div className="help-tip-row">
+                              <span>API Key：</span>
+                              <span>{ex.keyFormat}</span>
+                            </div>
                           </div>
-                          <div className="help-tip-row">
-                            <span>默认模型：</span>
-                            <code>{ex.model}</code>
-                          </div>
-                          <div className="help-tip-row">
-                            <span>API Key：</span>
-                            <span>{ex.keyFormat}</span>
-                          </div>
-                        </div>
-                      ))}
+                        ))}
+                      </div>
+                      <div className="help-tip-foot">
+                        提示：密钥仅存于本机数据库且界面自动脱敏；按 Esc 可关闭此提示。
+                      </div>
                     </div>
-                    <div className="help-tip-foot">
-                      提示：密钥仅存于本机数据库且界面自动脱敏；按 Esc 可关闭此提示。
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
+                  )}
+                </div>
+              )}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
+              {mode === 'models'
+                ? '保持极简配置，支持 DeepSeek、OpenAI、Google Gemini 及兼容端点'
+                : '仅高级模式可见 · Profile 路由、预拍控制与内核插件遥测'}
+            </div>
           </div>
 
           <button type="button" className="ghost-btn" onClick={onClose} aria-label="关闭窗口">
