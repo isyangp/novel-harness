@@ -4,6 +4,7 @@ import type {
   CodexEntry,
   ContextSlice,
   ContextSlot,
+  ReferenceInjectionTrace,
   StoryWorkspaceSnapshot,
 } from '@novel-harness/contracts';
 import { getActiveRecentProseMode } from '@novel-harness/kernel';
@@ -108,11 +109,7 @@ export interface NormalizedReferenceItem {
   source?: string;
 }
 
-export type ReferenceAdaptationMode =
-  | 'none'
-  | 'early_calibration'
-  | 'established_voice_scene'
-  | 'reader_correction_recall';
+export type ReferenceAdaptationMode = ReferenceInjectionTrace['mode'];
 
 export interface BookVoiceAssessment {
   established: boolean;
@@ -131,6 +128,7 @@ export interface AdaptiveReferenceSelection {
   heading: string;
   items: NormalizedReferenceItem[];
   voiceAssessment?: BookVoiceAssessment;
+  trace: ReferenceInjectionTrace;
 }
 
 const REFERENCE_CEILING_EARLY_CHARS = 3600;
@@ -405,8 +403,13 @@ export function selectExcerptSegmentForBudget(
   chapterHint = 1,
 ): string {
   const clean = text.replace(/\r\n/g, '\n').trim();
-  const limit = Math.max(80, Math.floor(maxChars));
+  const limit = Math.max(0, Math.floor(maxChars)) || 0;
   if (clean.length <= limit) return clean;
+  const ellipsis = '...';
+  if (limit <= ellipsis.length) return clean.slice(0, limit);
+  if (limit <= 2 * ellipsis.length) {
+    return `${clean.slice(0, limit - ellipsis.length).trimEnd()}${ellipsis}`;
+  }
 
   const rawParagraphs = clean
     .split(/\n+/)
@@ -430,9 +433,8 @@ export function selectExcerptSegmentForBudget(
     }
   }
 
-  if (units.length === 0) {
-    return `${clean.slice(0, limit - 1)}…`;
-  }
+  const omissionChars = (start: number, end: number) =>
+    (start > 0 ? ellipsis.length : 0) + (end < units.length - 1 ? ellipsis.length : 0);
 
   const lowerFocus = focusText.toLowerCase();
   const focusTerms = extractDistinctiveTerms(focusText, 48);
@@ -457,7 +459,7 @@ export function selectExcerptSegmentForBudget(
 
     // Stylistic density tie-breaker (dialogue / vivid punctuation / chapter rotation on Ch 2+ when unanchored)
     const hasDialogue = /[“”「」『』]/.test(unit) ? 3 : 0;
-    const substantialPara = unit.length >= 45 && unit.length <= limit ? 2 : 0;
+    const substantialPara = unit.length >= 45 && unit.length + omissionChars(i, i) <= limit ? 2 : 0;
     const chapterBias =
       chapterHint <= 1
         ? i === 0
@@ -478,37 +480,30 @@ export function selectExcerptSegmentForBudget(
     }
   }
 
-  // If the best single unit still exceeds budget, slice it cleanly on a natural boundary if possible
-  const anchor = units[bestIdx]!;
-  if (anchor.length > limit) {
-    const prefix = bestIdx > 0 ? '…' : '';
-    const sliced = anchor.slice(0, Math.max(40, limit - prefix.length - 1)).trimEnd();
-    return `${prefix}${sliced}…`;
-  }
-
   let startIdx = bestIdx;
   let endIdx = bestIdx;
-  let current = anchor;
+  let current = units[bestIdx]!;
 
   // Expand across complete paragraph/sentence units: forward first for reading flow, then backward
   while (endIdx + 1 < units.length) {
     const candidate = `${current}\n${units[endIdx + 1]!}`;
-    const ellipsisReserve = (startIdx > 0 ? 1 : 0) + (endIdx + 1 < units.length - 1 ? 1 : 0);
-    if (candidate.length + ellipsisReserve > limit) break;
+    if (candidate.length + omissionChars(startIdx, endIdx + 1) > limit) break;
     endIdx++;
     current = candidate;
   }
   while (startIdx - 1 >= 0) {
     const candidate = `${units[startIdx - 1]!}\n${current}`;
-    const ellipsisReserve = (startIdx - 1 > 0 ? 1 : 0) + (endIdx < units.length - 1 ? 1 : 0);
-    if (candidate.length + ellipsisReserve > limit) break;
+    if (candidate.length + omissionChars(startIdx - 1, endIdx) > limit) break;
     startIdx--;
     current = candidate;
   }
 
-  const prefix = startIdx > 0 ? '…' : '';
-  const suffix = endIdx < units.length - 1 ? '…' : '';
-  return `${prefix}${current}${suffix}`;
+  const prefix = startIdx > 0 ? ellipsis : '';
+  const suffix = endIdx < units.length - 1 ? ellipsis : '';
+  if (current.length + omissionChars(startIdx, endIdx) <= limit) return `${prefix}${current}${suffix}`;
+
+  // Clipping the anchor omits its end even when it is the last unit.
+  return `${prefix}${current.slice(0, limit - prefix.length - ellipsis.length).trimEnd()}${ellipsis}`;
 }
 
 /**
@@ -685,8 +680,27 @@ export function selectAdaptiveReferences(params: {
     reservedFallbackBudgetChars,
   } = params;
   const items = normalizeWorkspaceReferenceItems(workspace.referenceBundle);
+  const withTrace = (
+    selection: Omit<AdaptiveReferenceSelection, 'trace'>,
+    reason: string,
+    budgetChars?: number,
+  ): AdaptiveReferenceSelection => ({
+    ...selection,
+    trace: {
+      mode: selection.mode,
+      candidateCount: items.length,
+      injectedCount: selection.items.length,
+      injectedChars: selection.items.reduce((total, item) => total + item.text.length, 0),
+      injectedTitles: selection.items.map((item) => item.title),
+      injectedKinds: selection.items.map((item) => item.kind),
+      reason,
+      voiceReason: selection.voiceAssessment?.reason,
+      budgetChars,
+      chapterNumber: nextChapterNumber,
+    },
+  });
   if (items.length === 0) {
-    return { mode: 'none', heading: '', items: [] };
+    return withTrace({ mode: 'none', heading: '', items: [] }, 'no_prose_candidates');
   }
 
   const activeNotesText = workspace.pendingReaderNotes
@@ -756,7 +770,7 @@ export function selectAdaptiveReferences(params: {
           ? item.text
           : selectExcerptSegmentForBudget(item.text, remainingBudget, focusText, nextChapterNumber);
       const estimatedLen = overhead + selectedText.length;
-      if (usedChars + estimatedLen > budgetChars && picked.length > 0) continue;
+      if (usedChars + estimatedLen > budgetChars) continue;
       picked.push({ ...item, text: selectedText });
       usedChars += estimatedLen;
     }
@@ -791,15 +805,16 @@ export function selectAdaptiveReferences(params: {
     const recallBudget = resolveBudget(REFERENCE_CEILING_RECALL_CHARS, true);
     const chosen = fitWithinBudget(pool, 3, recallBudget, `${lowerCorrection}\n${lowerScene}`);
     if (chosen.length === 0) {
-      return { mode: 'none', heading: '', items: [], voiceAssessment };
+      return withTrace({ mode: 'none', heading: '', items: [], voiceAssessment },
+        pool.length ? 'budget_exhausted' : 'reader_correction_no_match', recallBudget);
     }
-    return {
+    return withTrace({
       mode: 'reader_correction_recall',
       heading:
         '=== 读者纠偏唤回参考（读者提示回调语感/节奏，请自然吸收其中的气韵与技法融入后续行文，严禁照搬原著人名或桥段） ===',
       items: chosen,
       voiceAssessment,
-    };
+    }, 'reader_correction_recalled', recallBudget);
   }
 
   // Mode 2: Book voice not yet established (early chapters OR thin prose OR low alignment with target register)
@@ -821,18 +836,18 @@ export function selectAdaptiveReferences(params: {
     const earlyBudget = resolveBudget(REFERENCE_CEILING_EARLY_CHARS, false);
     const chosen = fitWithinBudget(scored, 3, earlyBudget, earlyFocus);
     if (chosen.length === 0) {
-      return { mode: 'none', heading: '', items: [], voiceAssessment };
+      return withTrace({ mode: 'none', heading: '', items: [], voiceAssessment }, 'budget_exhausted', earlyBudget);
     }
     const heading =
       voiceAssessment.reason === 'low_alignment'
         ? '=== 采风参考语感（前文语感尚未稳定贴合目标气韵，继续提供参考校准，严禁照搬原著人名或剧情） ==='
         : '=== 采风参考语感（开篇定调阶段参考，仅取节奏气韵与叙事技法，严禁照搬原著人名或剧情） ===';
-    return {
+    return withTrace({
       mode: 'early_calibration',
       heading,
       items: chosen,
       voiceAssessment,
-    };
+    }, 'early_calibration_injected', earlyBudget);
   }
 
   // Mode 3: Book voice genuinely established (sufficient own prose + aligned register) -> book's own prose leads;
@@ -860,15 +875,16 @@ export function selectAdaptiveReferences(params: {
   const sceneBudget = resolveBudget(REFERENCE_CEILING_SCENE_CHARS, false);
   const chosen = fitWithinBudget(sceneScored, 2, sceneBudget, lowerScene);
   if (chosen.length === 0) {
-    return { mode: 'none', heading: '', items: [], voiceAssessment };
+    return withTrace({ mode: 'none', heading: '', items: [], voiceAssessment },
+      sceneScored.length ? 'budget_exhausted' : 'voice_established_no_scene_match', sceneBudget);
   }
-  return {
+  return withTrace({
     mode: 'established_voice_scene',
     heading:
       '=== 按需场景参考（本书自身语感已立，请以近章正文为主，以下仅作当前场景技法辅助，严禁照搬） ===',
     items: chosen,
     voiceAssessment,
-  };
+  }, 'scene_triggered_injected', sceneBudget);
 }
 
 /**
@@ -1307,6 +1323,7 @@ ${soulPrefixBody}${creativeBriefBlock}`;
       activatedCodexIds: activeCodex.map((e) => e.id),
       activatedCodexTitles: activeCodex.map((e) => e.title),
       slices,
+      referenceInjectionTrace: referenceSelection.trace,
     };
   }
 }

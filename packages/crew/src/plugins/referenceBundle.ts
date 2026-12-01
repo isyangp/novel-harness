@@ -410,7 +410,7 @@ const HTTP_URL = /https?:\/\/[^\s<>"'《》〈〉『』，。、；！？）】]
 
 interface CatalogQueryPlan {
   queries: string[];
-  titleHints: Array<{ title: string; author?: string }>;
+  titleHints: Array<{ title: string; author?: string; authorOptional?: boolean }>;
   urls: string[];
 }
 
@@ -418,6 +418,12 @@ function isGenreOnly(term: string): boolean {
   const key = term.toLowerCase();
   return key === '小说' || key === 'novel' || key === 'science fiction' || key === 'light novel' ||
     GENERIC_GENRE_ONLY_TERMS.has(key.replace(/小说$/, ''));
+}
+
+function isLocalCreativeCueToken(part: string): boolean {
+  return /^(?:我想|我要|我希望|我喜欢|我讨厌|我打算|我准备|我需要|我被|我曾经|我以前|关于|一种|如果|如何|为什么|怎么)/.test(part) ||
+    ((part.match(/\p{Script=Han}/gu)?.length ?? 0) >= 6 &&
+      /(?:使命|意义|命运|主题|成长|救赎|自我|寻找|探讨|经历|故事|人生|内心|世界观|设定)/.test(part));
 }
 
 function publicWorkUrl(raw: string): string | undefined {
@@ -455,7 +461,8 @@ function planCatalogQueries(seed: string): CatalogQueryPlan {
   if (bracketMatches.length > 0) {
     const outside = text.replace(EXPLICIT_TITLE, ' ').trim();
     const author = bracketMatches.length === 1 && outside.length >= 2 && outside.length <= 12 &&
-      CATALOG_TOKEN.test(outside) && !PRIVATE_CREATIVE_INTENT_RE.test(outside) && !isGenreOnly(outside)
+      CATALOG_TOKEN.test(outside) && !PRIVATE_CREATIVE_INTENT_RE.test(outside) &&
+      !isGenreOnly(outside) && !isLocalCreativeCueToken(outside)
       ? outside
       : undefined;
     // In a private pitch, only the contents of explicit public title markers are eligible.
@@ -473,12 +480,21 @@ function planCatalogQueries(seed: string): CatalogQueryPlan {
     const isCjk = hasCjk(text);
     if (parts.length <= (isCjk ? 4 : 6) && text.length <= (isCjk ? 64 : 80) && !PRIVATE_CREATIVE_INTENT_RE.test(parts.join(' ')) &&
         parts.every((part) => CATALOG_TOKEN.test(part) && part.length <= (hasCjk(part) ? 16 : 40))) {
-      const tokens = parts.filter((part) => !isGenreOnly(part));
+      const tokens = parts.filter((part) => !isGenreOnly(part) && !isLocalCreativeCueToken(part));
+      const hadLocalCreativeCue = parts.some(isLocalCreativeCueToken);
       if (tokens.length > 0) {
         const [first, second] = tokens;
-        if (isCjk || !second) {
-          plan.queries.push(tokens.slice(0, 2).join(' '), first);
-          plan.titleHints.push({ title: first, author: isCjk ? second : undefined });
+        if (!second) {
+          plan.queries.push(first);
+          plan.titleHints.push({ title: first });
+        } else if (isCjk) {
+          if (tokens.length === 2 && !hadLocalCreativeCue) {
+            plan.queries.push(`${first} ${second}`, first);
+            plan.titleHints.push({ title: first, author: second });
+          } else {
+            plan.queries.push(first, `${first} ${second}`);
+            plan.titleHints.push({ title: first, author: second, authorOptional: true });
+          }
         } else {
           // An English phrase may be a full title or a title followed by an author's surname.
           const fullTitle = tokens.join(' ');
@@ -601,6 +617,11 @@ function matchesCatalogAuthor(titleKey: string, hint: CatalogQueryPlan['titleHin
     titleKey !== normalizeCatalogTitle(hint.title));
 }
 
+function matchesListedCatalogAuthor(name: string, authorKey: string): boolean {
+  return normalizeCatalogTitle(name) === authorKey ||
+    (!hasCjk(authorKey) && name.normalize('NFKC').toLowerCase().split(/[^\p{L}\p{N}]+/u).includes(authorKey));
+}
+
 function scoreCatalogCandidate(candidate: CatalogCandidate, plan: CatalogQueryPlan): number {
   if (candidate.explicitUrl) return 20;
   const title = normalizeCatalogTitle(candidate.title);
@@ -612,10 +633,11 @@ function scoreCatalogCandidate(candidate: CatalogCandidate, plan: CatalogQueryPl
   const description = normalizeCatalogTitle(candidate.description ?? '');
   const authors = candidate.authors?.filter((name) => name.trim()) ?? [];
   for (const titleHint of plan.titleHints) {
-    const { title: hint, author } = titleHint;
+    const { title: hint, author, authorOptional } = titleHint;
     const target = normalizeCatalogTitle(hint);
     if (!target) continue;
     const authorPage = matchesCatalogAuthor(title, titleHint);
+    if (authorPage && authorOptional && !description.includes(target)) continue;
     const exact = title === target || candidate.aliases?.some((alias) => normalizeCatalogTitle(alias) === target);
     const partial = hasCjk(hint)
       ? target.length >= 2 && title.includes(target)
@@ -624,11 +646,9 @@ function scoreCatalogCandidate(candidate: CatalogCandidate, plan: CatalogQueryPl
     if (!exact && !partial && !authorPage) continue;
 
     const authorKey = normalizeCatalogTitle(author ?? '');
-    const corroborated = authorKey.length >= 2 && (description.includes(authorKey) || authors.some((name) =>
-      normalizeCatalogTitle(name) === authorKey ||
-      (!hasCjk(authorKey) && name.normalize('NFKC').toLowerCase().split(/[^\p{L}\p{N}]+/u).includes(authorKey)),
-    ));
-    if (authorKey.length >= 2 && authors.length > 0 && !corroborated) {
+    const corroborated = authorKey.length >= 2 &&
+      (description.includes(authorKey) || authors.some((name) => matchesListedCatalogAuthor(name, authorKey)));
+    if (!authorOptional && authorKey.length >= 2 && authors.length > 0 && !corroborated) {
       if (exact) return 0;
       continue;
     }
@@ -883,10 +903,20 @@ async function searchCatalog(
       ...(primary ? querySources(primary) : []),
       ...plan.urls.map((url) => queryPublicWorkMetadata(url, signal, fetchImpl)),
     ]);
-    if (!matches.length && fallback && fallback !== primary && !signal.aborted && Date.now() < expiresAt) {
-      matches = await collectMatches(querySources(fallback));
+    const remainingMs = expiresAt - Date.now();
+    if (fallback && fallback !== primary && !signal.aborted && remainingMs > 0) {
+      const listedAuthors = matches.flatMap(({ candidate }) => candidate.explicitUrl ? [] : candidate.authors ?? [])
+        .filter((name) => name.trim());
+      const uncorroboratedAuthor = remainingMs > 250 && listedAuthors.length > 0 &&
+        plan.titleHints.some(({ author, authorOptional }) => {
+          const authorKey = normalizeCatalogTitle(author ?? '');
+          return authorOptional && authorKey && !listedAuthors.some((name) => matchesListedCatalogAuthor(name, authorKey));
+        });
+      if (!matches.length || uncorroboratedAuthor) {
+        matches.push(...await collectMatches(querySources(fallback)));
+      }
     }
-    const author = plan.titleHints.find((hint) => hint.author && hasCjk(hint.author) &&
+    const author = plan.titleHints.find((hint) => !hint.authorOptional && hint.author && hasCjk(hint.author) &&
       matchesCatalogAuthor(normalizeCatalogTitle(hint.author), hint))?.author;
     if (!matches.length && author && !signal.aborted && expiresAt - Date.now() > 300) {
       matches = await collectMatches([queryWikipediaCatalog(author, 'zh', signal, fetchImpl)]);
@@ -923,6 +953,7 @@ export async function lookupOnlineCatalogMeta(
   const cacheKey = JSON.stringify([
     plan.queries.map((query) => query.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()),
     plan.urls,
+    plan.titleHints,
   ]);
   const now = Date.now();
   let cached = catalogCache.get(cacheKey);

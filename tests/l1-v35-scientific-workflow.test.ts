@@ -17,7 +17,7 @@ import { extractInspirationKeywords } from '../apps/server/src/studyLibrary.js';
 import { packReaderPages } from '../apps/web/src/components/ReaderView.js';
 
 const PUBLIC_QUERY = '逆天邪神 火星引力 星瞳茉莉 彼岸修罗';
-const EXPECTED_QUERIES = ['逆天邪神 火星引力', '逆天邪神'];
+const EXPECTED_QUERIES = ['逆天邪神', '逆天邪神 火星引力'];
 const EXEMPLAR_PLUGIN = 'crew.empathy-intake.craft-exemplar';
 const protagonist = '许问秋';
 const craftText = [
@@ -98,7 +98,7 @@ afterEach(() => {
 describe('Public catalog grounding', () => {
   it('decomposes public keywords and ranks exact title with corroborated author across concurrent sources', async () => {
     expect(extractPublicCatalogQueries(PUBLIC_QUERY)).toEqual(EXPECTED_QUERIES);
-    expect(extractPublicCatalogQueries('玄幻 逆天邪神｜火星引力')).toEqual(EXPECTED_QUERIES);
+    expect(extractPublicCatalogQueries('玄幻 逆天邪神｜火星引力')).toEqual(['逆天邪神 火星引力', '逆天邪神']);
     expect(extractPublicCatalogQueries('《三体》 与 〈球状闪电〉 / 『流浪地球』'))
       .toEqual(['三体', '球状闪电', '流浪地球']);
     expect(extractPublicCatalogQueries('《三体》 刘慈欣')).toEqual(['三体 刘慈欣', '三体']);
@@ -404,7 +404,7 @@ describe('Prose-first calibration', () => {
   it.each(['valid', 'name leak', 'short', 'error', 'disabled', 'reader prose'] as const)(
     'commits against agent_bridge with the %s exemplar outcome',
     async (mode) => {
-      vi.stubEnv('NOVEL_HARNESS_DYNAMIC_CALIBRATION', mode === 'disabled' ? 'OFF' : undefined);
+      vi.stubEnv('NOVEL_HARNESS_DYNAMIC_CALIBRATION', mode === 'disabled' ? 'OFF' : '1');
       const kernel = await openKernel();
       kernel.router.applyGlobalProvider('agent_bridge', 'gpt-6.1-terra');
       const invoker = vi.fn(async (req: ModelInvocationRequest) => {
@@ -431,6 +431,7 @@ describe('Prose-first calibration', () => {
 
         const samples = committed.referenceBundle.items.filter(isOriginalCalibrationItem);
         if (mode === 'valid') {
+          expect(committed.referenceBundle.notes).toContain('已生成动态原创技法试音样本（非原著原文）。');
           expect(samples).toHaveLength(1);
           expect(samples[0].source).toBe('original_calibration:dynamic_craft_exemplar | material=synthetic_optional | 非原著原文');
           expect(samples[0].text).toContain(craftText);
@@ -457,7 +458,13 @@ describe('Prose-first calibration', () => {
         } else if (mode === 'reader prose') {
           expect(samples).toEqual([]);
         } else {
-          expect(samples).toMatchObject([{ source: expect.stringContaining('builtin_modern_route') }]);
+          expect(samples).toHaveLength(2);
+          expect(samples.every((item) => item.source?.includes('curated_craft_exemplar/'))).toBe(true);
+          const failure = { 'name leak': '角色名冲突', short: '正文过短', error: '主笔模型调用出错', disabled: '' }[mode];
+          if (failure) {
+            expect(committed.referenceBundle.notes?.join('\n')).toContain(failure);
+            expect(committed.referenceBundle.notes?.join('\n')).toContain('已回退至精选样本');
+          }
         }
       } finally {
         await kernel.stop();
@@ -465,8 +472,8 @@ describe('Prose-first calibration', () => {
     },
   );
 
-  it('uses the built-in sample when the writer route is standin', async () => {
-    vi.stubEnv('NOVEL_HARNESS_DYNAMIC_CALIBRATION', undefined);
+  it('uses curated samples when dynamic calibration is enabled and the writer route is standin', async () => {
+    vi.stubEnv('NOVEL_HARNESS_DYNAMIC_CALIBRATION', '1');
     const kernel = await openKernel();
     try {
       const routeCall = vi.spyOn(kernel.router, 'invoke');
@@ -474,8 +481,10 @@ describe('Prose-first calibration', () => {
         queryFallback: '现代都市 克制日常 雨夜 留白', skipAll: true,
       });
       expect(routeCall.mock.calls.map(([req]) => req.pluginId)).toEqual(['crew.empathy-intake.commit']);
-      expect(committed.referenceBundle.items.filter(isOriginalCalibrationItem))
-        .toMatchObject([{ source: expect.stringContaining('builtin_modern_route') }]);
+      const samples = committed.referenceBundle.items.filter(isOriginalCalibrationItem);
+      expect(samples).toHaveLength(2);
+      expect(samples.every((item) => item.source?.includes('curated_craft_exemplar/'))).toBe(true);
+      expect(committed.referenceBundle.notes?.join('\n')).toContain('主笔模型为替身');
     } finally {
       await kernel.stop();
     }
@@ -545,9 +554,10 @@ describe('Prose-first calibration', () => {
     }
   });
 
-  it('bounds a stalled writer and returns the built-in sample at the deadline', async () => {
+  it('bounds a stalled writer and returns curated samples at the default deadline', async () => {
     const kernel = await openKernel();
-    vi.stubEnv('NOVEL_HARNESS_DYNAMIC_CALIBRATION', undefined);
+    vi.stubEnv('NOVEL_HARNESS_DYNAMIC_CALIBRATION', '1');
+    vi.stubEnv('NOVEL_HARNESS_CALIBRATION_TIMEOUT_MS', undefined);
     vi.useFakeTimers();
     kernel.router.applyGlobalProvider('agent_bridge', 'test-stalled-writer');
     const invoker = vi.fn(async (req: ModelInvocationRequest) => {
@@ -562,11 +572,13 @@ describe('Prose-first calibration', () => {
       await vi.waitFor(() => expect(invoker.mock.lastCall?.[0].pluginId).toBe(EXEMPLAR_PLUGIN));
       const signal = invoker.mock.lastCall![0].signal;
       expect(signal?.aborted).toBe(false);
-      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.advanceTimersByTimeAsync(45_000);
       expect(signal?.aborted).toBe(true);
       const { committed } = await commit;
-      expect(committed.referenceBundle.items.filter(isOriginalCalibrationItem))
-        .toMatchObject([{ source: expect.stringContaining('builtin_modern_route') }]);
+      const samples = committed.referenceBundle.items.filter(isOriginalCalibrationItem);
+      expect(samples).toHaveLength(2);
+      expect(samples.every((item) => item.source?.includes('curated_craft_exemplar/'))).toBe(true);
+      expect(committed.referenceBundle.notes?.join('\n')).toContain('动态原创试音超时（45000 ms）');
     } finally {
       await kernel.stop();
     }

@@ -1,5 +1,6 @@
 import { Context, Service } from '@deepseek-ai/cordis';
 import type {
+  ReferenceInjectionTrace,
   StepTelemetry,
   StoryProject,
   StoryWorkspaceSnapshot,
@@ -29,6 +30,7 @@ export interface DirectStreamChapterResult {
   activatedCodexTitles: string[];
   recentProseMode: RecentProseMode;
   recentProseWindowChapters: 1 | 2;
+  referenceInjectionTrace?: ReferenceInjectionTrace;
   telemetry: StepTelemetry;
 }
 
@@ -163,6 +165,18 @@ export class DirectStreamWriterService extends Service {
         activatedCodexTitles: assembled.activatedCodexTitles,
         recentProseMode,
         recentProseWindowChapters,
+        referenceInjectionTrace: {
+          mode: 'none',
+          candidateCount: assembled.referenceInjectionTrace?.candidateCount ?? 0,
+          injectedCount: 0,
+          injectedChars: 0,
+          injectedTitles: [],
+          injectedKinds: [],
+          reason: 'standin_bypassed',
+          voiceReason: assembled.referenceInjectionTrace?.voiceReason,
+          budgetChars: assembled.referenceInjectionTrace?.budgetChars,
+          chapterNumber: nextChapterNumber,
+        },
         telemetry: res.telemetry,
       };
     }
@@ -186,6 +200,7 @@ export class DirectStreamWriterService extends Service {
       activatedCodexTitles: assembled.activatedCodexTitles,
       recentProseMode,
       recentProseWindowChapters,
+      referenceInjectionTrace: assembled.referenceInjectionTrace,
       telemetry: res.telemetry,
     };
   }

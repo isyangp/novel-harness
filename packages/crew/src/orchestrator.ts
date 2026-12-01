@@ -630,6 +630,7 @@ export class StoryCrewOrchestrator extends Service {
     nextSnapshot.chapterNumber = nextChapterNumber;
     nextSnapshot.schemaVersion = 3;
     nextSnapshot.workspace = workspace;
+    nextSnapshot.workspace.lastReferenceTrace = written.referenceInjectionTrace;
 
     const chapter: ChapterNode = {
       id: `ch_${crypto.randomUUID().slice(0, 8)}`,
@@ -658,6 +659,7 @@ export class StoryCrewOrchestrator extends Service {
       isPreproduced: false,
       pipelineVersion: 'v3',
       codexActivatedIds: written.activatedCodexIds,
+      referenceInjectionTrace: written.referenceInjectionTrace,
       compactionTriggered: false,
       volumeTransitionTriggered: false,
       dispatcherTriggered: false,
@@ -789,7 +791,10 @@ export class StoryCrewOrchestrator extends Service {
       if (latestRevision !== startRevision) {
         const latestSnap = this.ctx.canon.getActiveSnapshot(projectId, targetBranchId);
         if (latestSnap.workspace) {
-          chapter.worldSnapshot.workspace = structuredClone(latestSnap.workspace);
+          chapter.worldSnapshot.workspace = {
+            ...structuredClone(latestSnap.workspace),
+            lastReferenceTrace: chapter.referenceInjectionTrace,
+          };
         }
       }
 
@@ -1236,29 +1241,9 @@ export class StoryCrewOrchestrator extends Service {
     return result;
   }
 
-  /**
-   * Presentation Boundary Contract:
-   * - `mode === 'reader'` (default): 100% pure reading DTO, physically stripping all backstage
-   *   manuscripts, Codex dumps, telemetry steps, critic scores, rehearsal turns, and actor whispers!
-   * - `mode === 'root'`: full observability & Author's Notebook access.
-   */
-  getProjectDetailForPresentation(
-    projectId: string,
-    mode: PresentationMode = 'reader',
-  ): ProjectDetailResponse {
-    const full = this.getProjectDetail(projectId);
-    if (mode === 'root') {
-      return { ...full, presentationMode: 'root' };
-    }
-
-    const sanitizedProject: StoryProject = {
-      ...full.project,
-      dnaCard: undefined,
-      storyBible: undefined,
-    };
-
-    const sanitizedSnapshot: WorldSnapshot = {
-      ...full.activeSnapshot,
+  private sanitizeSnapshotForReader(snapshot: WorldSnapshot): WorldSnapshot {
+    return {
+      ...snapshot,
       worldRules: [],
       characters: [],
       secrets: [],
@@ -1272,9 +1257,14 @@ export class StoryCrewOrchestrator extends Service {
       workspace: undefined,
       recentSummary: '',
     };
+  }
 
-    const sanitizedChapters: ChapterNode[] = full.chapters.map((ch) => ({
-      ...ch,
+  sanitizeChapterForReader(
+    chapter: ChapterNode,
+    sanitizedSnapshot = this.sanitizeSnapshotForReader(chapter.worldSnapshot),
+  ): ChapterNode {
+    return {
+      ...chapter,
       cliffhangerHook: '',
       directorBeatSummary: '',
       screenwriterNotes: [],
@@ -1285,6 +1275,7 @@ export class StoryCrewOrchestrator extends Service {
       generationFingerprint: undefined,
       rawDraftWordCount: undefined,
       codexActivatedIds: undefined,
+      referenceInjectionTrace: undefined,
       compactionTriggered: undefined,
       volumeTransitionTriggered: undefined,
       scribeState: undefined,
@@ -1309,13 +1300,36 @@ export class StoryCrewOrchestrator extends Service {
         ngRetries: 0,
         steps: [],
       },
-    }));
+    };
+  }
+
+  /**
+   * Presentation Boundary Contract:
+   * - `mode === 'reader'` (default): 100% pure reading DTO, physically stripping all backstage
+   *   manuscripts, Codex dumps, telemetry steps, critic scores, rehearsal turns, and actor whispers!
+   * - `mode === 'root'`: full observability & Author's Notebook access.
+   */
+  getProjectDetailForPresentation(
+    projectId: string,
+    mode: PresentationMode = 'reader',
+  ): ProjectDetailResponse {
+    const full = this.getProjectDetail(projectId);
+    if (mode === 'root') {
+      return { ...full, presentationMode: 'root' };
+    }
+
+    const sanitizedProject: StoryProject = {
+      ...full.project,
+      dnaCard: undefined,
+      storyBible: undefined,
+    };
+    const sanitizedSnapshot = this.sanitizeSnapshotForReader(full.activeSnapshot);
 
     return {
       presentationMode: 'reader',
       project: sanitizedProject,
       branches: full.branches,
-      chapters: sanitizedChapters,
+      chapters: full.chapters.map((chapter) => this.sanitizeChapterForReader(chapter, sanitizedSnapshot)),
       activeSnapshot: sanitizedSnapshot,
       lookAhead: full.lookAhead,
       recentEvents: [],

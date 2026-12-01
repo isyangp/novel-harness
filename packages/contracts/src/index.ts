@@ -442,6 +442,19 @@ export interface ReferenceBundle {
   builtAt?: string;
 }
 
+export interface ReferenceInjectionTrace {
+  mode: 'none' | 'early_calibration' | 'established_voice_scene' | 'reader_correction_recall';
+  candidateCount: number;
+  injectedCount: number;
+  injectedChars: number;
+  injectedTitles: string[];
+  injectedKinds: string[];
+  reason: string;
+  voiceReason?: string;
+  budgetChars?: number;
+  chapterNumber?: number;
+}
+
 export interface WhisperArchiveEntry {
   id: string;
   content: string;
@@ -525,6 +538,7 @@ export interface StoryWorkspaceSnapshot {
   vibeProfile?: StoryVibeProfile;
   /** 强来源隔离的合规参考包（由 ./referenceBundle 构建并在采风与开书间透传） */
   referenceBundle?: ReferenceBundle;
+  lastReferenceTrace?: ReferenceInjectionTrace;
   codex: CodexEntry[];
   volumeMilestonesMd: string;
   recentSummaries: RecentChapterSummary[];
@@ -687,6 +701,7 @@ export interface AssembledChapterContext {
   activatedCodexIds: string[];
   activatedCodexTitles: string[];
   slices: ContextSlice[];
+  referenceInjectionTrace?: ReferenceInjectionTrace;
 }
 
 export interface IsolationAudit {
@@ -871,6 +886,7 @@ export interface ChapterNode {
   editorSummary?: string;
   /** v3.0 极简遥测与按需唤醒记录（仅 Root 模式可见） */
   codexActivatedIds?: string[];
+  referenceInjectionTrace?: ReferenceInjectionTrace;
   compactionTriggered?: boolean;
   dispatcherTriggered?: boolean;
   streamed?: boolean;

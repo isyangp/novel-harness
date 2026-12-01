@@ -3,6 +3,7 @@ import {
   getManualWhisper,
   type CodexCategory,
   type CodexEntry,
+  type ReferenceInjectionTrace,
   type StoryWorkspaceSnapshot,
   type VerifiedQuoteAnchor,
   type WhisperArchiveEntry,
@@ -34,6 +35,63 @@ const CATEGORY_LABELS: Record<CodexCategory, string> = {
   location_faction: '地名/势力',
   thread_anchor: '线索/旧物',
 };
+
+const REFERENCE_MODE_LABELS: Record<ReferenceInjectionTrace['mode'], string> = {
+  none: '未注入',
+  early_calibration: '开篇试音',
+  established_voice_scene: '场景匹配',
+  reader_correction_recall: '读者纠偏唤回',
+};
+
+const REFERENCE_REASON_LABELS: Record<string, string> = {
+  standin_bypassed: '离线演示模板，未向真实模型发送参考语料',
+  no_prose_candidates: '无候选正文',
+  budget_exhausted: '剩余预算不足',
+  early_calibration_injected: '本书语感尚未立稳',
+  reader_correction_recalled: '收到读者纠偏信号',
+  reader_correction_no_match: '无可唤回的正文',
+  scene_triggered_injected: '匹配当前场景',
+  voice_established_no_scene_match: '本书语感已立，当前场景无匹配',
+};
+
+function ReferenceSources({ workspace }: { workspace: StoryWorkspaceSnapshot }) {
+  const { referenceBundle, lastReferenceTrace: trace } = workspace;
+  if (!referenceBundle && !trace) return null;
+  const items = referenceBundle?.items ?? [];
+  const notes = referenceBundle?.notes ?? [];
+  return (
+    <section style={{ marginTop: 18 }}>
+      <h3 className="field-label">参考语料与实发追踪</h3>
+      {trace && (
+        <div className="codex-item" style={{ fontSize: 12 }}>
+          {trace.chapterNumber !== undefined && `第 ${trace.chapterNumber} 章 · `}
+          {REFERENCE_MODE_LABELS[trace.mode]} · 实发 {trace.injectedCount} 段（{trace.injectedChars} 字） · {REFERENCE_REASON_LABELS[trace.reason] ?? trace.reason}
+          {trace.injectedTitles.length > 0 && (
+            <div style={{ color: 'var(--ink-muted)', marginTop: 4 }}>{trace.injectedTitles.join('、')}</div>
+          )}
+        </div>
+      )}
+      {items.length === 0 && <p style={{ fontSize: 12, color: 'var(--ink-muted)' }}>当前无参考正文条目</p>}
+      {items.map((item, idx) => (
+        <div key={`${item.kind}_${idx}`} className="codex-item">
+          <div className="codex-item-top">
+            <span className="tag-subtle accent">{item.kind}</span>
+            <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>{item.title}</span>
+          </div>
+          {item.source && (
+            <div style={{ fontSize: 12, color: 'var(--ink-muted)', overflowWrap: 'anywhere' }}>出处：{item.source}</div>
+          )}
+        </div>
+      ))}
+      {notes.length > 0 && (
+        <details style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 8 }}>
+          <summary>检索与校准说明（{notes.length} 条）</summary>
+          <ul>{notes.map((note, idx) => <li key={idx}>{note}</li>)}</ul>
+        </details>
+      )}
+    </section>
+  );
+}
 
 const FOLD_LIMIT = 3;
 
@@ -566,32 +624,7 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
                     </div>
                   )}
 
-                  {workspace.referenceBundle && workspace.referenceBundle.items.length > 0 && (
-                    <div style={{ marginTop: 18 }}>
-                      <label className="field-label">
-                        参考来源（{workspace.referenceBundle.items.length} 条 · 来源与用途隔离）
-                      </label>
-                      {workspace.referenceBundle.items.map((item, idx) => (
-                        <div key={`${item.kind}_${idx}`} className="codex-item">
-                          <div className="codex-item-top">
-                            <span className="tag-subtle accent">{item.kind}</span>
-                            <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                              {item.title}
-                            </span>
-                          </div>
-                          <div
-                            style={{
-                              fontSize: 12,
-                              color: 'var(--ink-muted)',
-                              wordBreak: 'break-all',
-                            }}
-                          >
-                            出处：{item.source}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                  <ReferenceSources workspace={workspace} />
                 </div>
               )}
 

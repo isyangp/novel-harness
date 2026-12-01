@@ -12,6 +12,7 @@ import type {
   IntakeQuestionKind,
   ReadingVibePreset,
   ReferenceBundle,
+  ReferenceBundleItem,
   ReferenceSourceAttribution,
   StepTelemetry,
   StoryVibeProfile,
@@ -19,6 +20,7 @@ import type {
 } from '@novel-harness/contracts';
 import '@novel-harness/kernel';
 import { invokeStructuredJson } from '../utils/llmJson.js';
+import { selectCuratedCraftExemplars } from './craftExemplars.js';
 import {
   buildReferenceBundle,
   formatOriginalCalibrationItem,
@@ -39,7 +41,7 @@ declare module '@deepseek-ai/cordis' {
 export interface CommittedIntakePayload {
   bookTitle: string;
   epigraph: string;
-  workspace: StoryWorkspaceSnapshot;
+  workspace: StoryWorkspaceSnapshot & { vibeProfile: StoryVibeProfile };
   worldStage: string;
   creativeBrief: string;
   referenceBundle: ReferenceBundle;
@@ -1617,7 +1619,9 @@ export class EmpathyIntakeService extends Service {
       Math.min(5, Math.floor(normalizedParams.maxRounds ?? DEFAULT_MAX_ROUNDS)),
     );
 
-    const referenceBundle = await buildReferenceBundle(trimmed, cleanUserExcerpt);
+    const referenceBundle = await buildReferenceBundle(trimmed, cleanUserExcerpt, {
+      enableOriginalCalibrationFallback: false,
+    });
     const referenceSources = extractReferenceSources(referenceBundle);
     const standInPlan = buildStandInStartTurn(trimmed, cleanUserExcerpt);
 
@@ -1753,6 +1757,7 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'intake')}
         session.userExcerpt = nextExcerpt;
         session.referenceBundle = await buildReferenceBundle(session.sourceQuery, nextExcerpt, {
           previousBundle: session.referenceBundle,
+          enableOriginalCalibrationFallback: false,
         });
         session.referenceSources = extractReferenceSources(session.referenceBundle);
       }
@@ -1862,12 +1867,16 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '（读者上一轮未做�
 
   private async generateCraftExemplar(
     committed: CommittedIntakePayload,
+    characterNames: string[],
     parentSignal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<{ item?: ReferenceBundleItem; note: string }> {
     throwIfIntakeAborted(parentSignal);
-    const flag = process.env.NOVEL_HARNESS_DYNAMIC_CALIBRATION?.trim().toLowerCase();
-    if (!resolveOriginalCalibrationFallbackEnabled() || flag === '0' || flag === 'false' || flag === 'off' ||
-        committed.referenceBundle.items.some(isRealProseReferenceItem)) return;
+    const configuredTimeout = process.env.NOVEL_HARNESS_CALIBRATION_TIMEOUT_MS?.trim();
+    const parsedTimeout = configuredTimeout ? Number(configuredTimeout) : NaN;
+    const timeoutMs = Number.isFinite(parsedTimeout)
+      ? Math.min(120_000, Math.max(1_000, Math.floor(parsedTimeout)))
+      : 45_000;
+    const timeoutNote = `动态原创试音超时（${timeoutMs} ms）。`;
 
     const controller = new AbortController();
     const signal = parentSignal
@@ -1877,16 +1886,13 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '（读者上一轮未做�
     let onAbort: (() => void) | undefined;
     try {
       const router = this.ctx.modelRouter;
-      if (router.getRouteForRole('prose_renderer').providerType === 'standin' || signal.aborted) return;
-
-      const characterNames = committed.workspace.codex
-        .filter((entry) => entry.category === 'character')
-        .map((entry) => entry.title.trim())
-        .filter((name) => name.length >= 2);
+      if (router.getRouteForRole('prose_renderer').providerType === 'standin') {
+        return { note: '主笔模型为替身，已跳过动态原创试音。' };
+      }
       const deadline = new Promise<undefined>((resolve) => {
         onAbort = () => resolve(undefined);
         signal.addEventListener('abort', onAbort, { once: true });
-        timer = setTimeout(() => controller.abort(), 15_000);
+        timer = setTimeout(() => controller.abort(), timeoutMs);
       });
       const result = await Promise.race([
         deadline,
@@ -1897,7 +1903,10 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '（读者上一轮未做�
 分别以【样带一·节奏与气韵】和【样带二·对话与张力】开头，直接输出纯文本。
 两段均须使用与本书人物、情节和场景完全无关的临时人物和独立场景。不得提及或复用本书人名。
 不得模仿或复制任何受版权保护作品的情节、人名或引文。仅写具体感官叙事与对话，禁止元评论、技法解释、抽象说教或围栏。`,
-          dynamicUserPrompt: `确认的创作简报：
+          dynamicUserPrompt: `确认的读感：${committed.workspace.vibeProfile.label}
+确认的题材：${committed.worldStage}
+
+确认的创作简报：
 ${committed.creativeBrief}
 
 创作基调：
@@ -1909,34 +1918,79 @@ ${committed.workspace.soulMd}
           signal,
         }),
       ]);
-      if (!result || result.usedStandIn || signal.aborted) return;
+      if (controller.signal.aborted) return { note: timeoutNote };
+      if (!result || result.usedStandIn) return { note: '动态原创试音失败，未取得主笔模型正文。' };
       const text = result.text.replace(/^[\t ]*```[^\r\n]*$/gm, '').replace(/```/g, '').trim();
+      if (text.replace(/\s+/g, '').length < 260) return { note: '动态原创试音正文过短（不足 260 字）。' };
       const screened = text.normalize('NFKC').toLowerCase();
-      if (text.length < 260 ||
-          characterNames.some((name) => screened.includes(name.normalize('NFKC').toLowerCase()))) return;
+      if (characterNames.some((name) => screened.includes(name.normalize('NFKC').toLowerCase()))) {
+        return { note: '动态原创试音与本书角色名冲突。' };
+      }
 
       const item = formatOriginalCalibrationItem({
         title: '专属技法试音',
         text,
         origin: 'dynamic_craft_exemplar',
       });
-      if (!item) return;
+      if (!item) return { note: '动态原创试音失败，无法格式化正文。' };
       item.source = 'original_calibration:dynamic_craft_exemplar | material=synthetic_optional | 非原著原文';
-      const bundle = {
-        ...committed.referenceBundle,
-        items: [...committed.referenceBundle.items.filter((ref) => !isOriginalCalibrationItem(ref)), item],
-      };
-      committed.referenceBundle = bundle;
-      committed.workspace.referenceBundle = bundle;
-      committed.referenceSources = extractReferenceSources(bundle);
       committed.telemetrySteps.push(result.telemetry);
+      return { item, note: '已生成动态原创技法试音样本（非原著原文）。' };
     } catch {
-      // Optional calibration must not prevent the committed book from opening.
+      return { note: controller.signal.aborted ? timeoutNote : '动态原创试音失败，主笔模型调用出错。' };
     } finally {
       clearTimeout(timer);
       if (onAbort) signal.removeEventListener('abort', onAbort);
       throwIfIntakeAborted(parentSignal);
     }
+  }
+
+  private async attachPostIntakeCalibration(
+    committed: CommittedIntakePayload,
+    sourceQuery: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    throwIfIntakeAborted(signal);
+    const bundle = {
+      ...committed.referenceBundle,
+      items: committed.referenceBundle.items.filter((item) => !isOriginalCalibrationItem(item)),
+      notes: [...(committed.referenceBundle.notes ?? [])],
+    };
+    if (!bundle.items.some(isRealProseReferenceItem)) {
+      if (!resolveOriginalCalibrationFallbackEnabled()) {
+        bundle.notes.push('已按配置关闭可选原创试音样本（NOVEL_HARNESS_ORIGINAL_CALIBRATION=0）。');
+      } else {
+        const { vibeProfile, codex, soulMd } = committed.workspace;
+        const { worldStage, creativeBrief } = committed;
+        const characterNames = codex.filter((entry) => entry.category === 'character')
+          .flatMap((entry) => [entry.title, ...entry.aliases]).map((name) => name.trim()).filter(Boolean);
+        const flag = process.env.NOVEL_HARNESS_DYNAMIC_CALIBRATION?.trim().toLowerCase();
+        const dynamicEnabled = flag === '1' || flag === 'true' || flag === 'on';
+        let dynamicItem: ReferenceBundleItem | undefined;
+        if (dynamicEnabled) {
+          const dynamic = await this.generateCraftExemplar(committed, characterNames, signal);
+          bundle.notes.push(dynamic.note);
+          dynamicItem = dynamic.item;
+        }
+        if (dynamicItem) {
+          bundle.items.push(dynamicItem);
+        } else {
+          const selected = selectCuratedCraftExemplars({
+            vibeProfile, worldStage, creativeBrief, soulMd, seed: sourceQuery, forbiddenNames: characterNames,
+          });
+          bundle.items.push(...selected.items);
+          const note = selected.items.length > 0
+            ? `已按本书读感「${vibeProfile.label}」与题材「${worldStage}」匹配 ${selected.items.length} 段精选写法动作试音样本（非原著原文，0 延迟）。`
+            : '未找到符合本书读感、题材和角色名隔离要求的精选试音样本。';
+          bundle.notes.push(dynamicEnabled
+            ? `${selected.items.length > 0 ? '已回退至精选样本。' : '已尝试回退至精选样本。'}${note}`
+            : note);
+        }
+      }
+    }
+    committed.referenceBundle = bundle;
+    committed.workspace.referenceBundle = bundle;
+    committed.referenceSources = extractReferenceSources(bundle);
   }
 
   async commitIntake(
@@ -1958,6 +2012,7 @@ ${committed.workspace.soulMd}
     ) {
       referenceBundle = await buildReferenceBundle(sourceQuery, effectiveUserExcerpt, {
         previousBundle: referenceBundle,
+        enableOriginalCalibrationFallback: false,
       });
       if (session) {
         session.userExcerpt = effectiveUserExcerpt;
@@ -2204,7 +2259,7 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'commit')}
       telemetrySteps: res.telemetrySteps,
     };
 
-    await this.generateCraftExemplar(committed, params.signal);
+    await this.attachPostIntakeCalibration(committed, sourceQuery, params.signal);
     throwIfIntakeAborted(params.signal);
 
     if (session) {

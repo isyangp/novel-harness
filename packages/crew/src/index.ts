@@ -59,6 +59,7 @@ export {
 } from './orchestrator.js';
 export { actorSandboxPlugin, ActorSandboxService } from './plugins/actorSandbox.js';
 export { directorPlugin, DirectorService, type ChapterBeatPlan } from './plugins/director.js';
+export { CURATED_CRAFT_EXEMPLARS, selectCuratedCraftExemplars } from './plugins/craftExemplars.js';
 export { dnaDecoderPlugin, DnaDecoderService } from './plugins/dnaDecoder.js';
 export {
   empathyIntakePlugin,

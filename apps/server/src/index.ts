@@ -556,7 +556,8 @@ export async function createNovelHarnessServer(options?: {
               project: enrichProjectForDisplay(kernel.canon, rawDetail.project, mode, curatedMap),
             };
             const sanitizedChapter =
-              detail.chapters.find((c) => c.id === chapter.id) ?? chapter;
+              detail.chapters.find((c) => c.id === chapter.id) ??
+              (mode === 'reader' ? kernel.ctx.storyCrew.sanitizeChapterForReader(chapter) : chapter);
             emitSse('done', { chapter: sanitizedChapter, detail });
           } catch (streamErr) {
             if (!abortController.signal.aborted) {
