@@ -4,6 +4,7 @@
 
 ## 阅读入口
 
+- [Agent 本机自主测试手册](AGENT_LOCAL_TESTING_MANUAL.md)：面向 AI Agent 的隔离端口/内存库调试、Antigravity/Codex 本机订阅引擎 E2E 闭环、多章采样与 UI 自动化验收手册。
 - [当前 V3 交接](HANDOFF_V3_CURRENT.md)整理了当时的实现、验收和待完成工作。
 - [V3 蓝图](NOVEL_HARNESS_V3_BLUEPRINT.md)与 [V2 复盘和 V3 定型会议纪要](v2复盘与v3定型会议纪要.md)记录了设计方向和讨论背景。
 - [产品决策与执行](本轮产品决策与执行.md)、各份「迭代评审」文档记录了产品、工程和验收讨论。
