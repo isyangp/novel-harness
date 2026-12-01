@@ -226,10 +226,10 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
         matchMode: 'exact',
       });
 
-      // Chapter 2 writer prompt receives thick summary, Codex detail, and [第1章] verified quote!
+      // Chapter 2 keeps Codex detail and the verified quote. Full Ch1 replaces its summary.
       await kernel.ctx.storyCrew.produceNextChapter(projectId, branchId);
       const promptCh2 = writerCalls[1].dynamicUserPrompt;
-      expect(promptCh2).toContain('左肩旧伤未愈');
+      expect(promptCh2).not.toContain('左肩旧伤未愈');
       expect(promptCh2).toContain('半枚赤铜残玦');
       expect(promptCh2).toContain('[第1章]「“欠他的那半条命，今夜先还三成，剩下的去北境清算。”」');
       expect(promptCh2).not.toContain('编造');
@@ -238,7 +238,7 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
     }
   });
 
-  it('2. 取消 6 章硬切 + 模型在第 8 章判定换卷：归档入可恢复 archivedVolumes、LookAhead 预拍第 9 章同收窄为 1 章、异窗口缓存拒领、第 10 章恢复 2 章、支持一键恢复归档', async () => {
+  it('2. 取消 6 章硬切 + 模型在第 8 章判定换卷：归档入可恢复 archivedVolumes、LookAhead 预拍第 9 章同收窄为 1 章、异窗口缓存拒领、第 10 章恢复自适应全文窗口、支持一键恢复归档', async () => {
     delete process.env.NOVEL_HARNESS_RECENT_PROSE_MODE;
     delete process.env.NOVEL_HARNESS_WRITER_CONTEXT_BUDGET_TOKENS;
 
@@ -420,17 +420,18 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
       expect(liveCh9Call.dynamicUserPrompt).toContain('VOL_CH8_START');
       expect(liveCh9Call.dynamicUserPrompt).not.toContain('VOL_CH7_START');
 
-      // After Ch 9 finishes (normal chapter), window restores to 2 -> LookAhead/Live Ch 10 gets Ch 8 + Ch 9!
+      // After Ch 9 finishes, the adaptive window can include archived prose again.
       const wsAfter9 = (await kernel.ctx.storyCrew.getBranchWorkspace(projectId, branchId)).workspace;
-      expect(wsAfter9.recentProseWindowChapters).toBe(2);
+      expect(wsAfter9.recentProseWindowChapters).toBeUndefined();
 
       await waitForLookAheadReady(kernel, projectId, branchId, 10);
       const ch10Call = writerCalls.filter((c) => c.chapterNumber === 10)[0];
       expect(ch10Call.dynamicUserPrompt).toContain('VOL_CH8_START');
       expect(ch10Call.dynamicUserPrompt).toContain('VOL_CH9_START');
+      expect(ch10Call.dynamicUserPrompt).toContain('VOL_CH7_START');
       const ch10 = await kernel.ctx.storyCrew.produceNextChapter(projectId, branchId);
       expect(ch10.isPreproduced).toBe(true);
-      expect(ch10.recentProseWindowChapters).toBe(2);
+      expect(ch10.recentProseWindowChapters).toBe(8);
 
       // Recoverable archive restore: restore the folded Volume 1 back into workspace!
       const archiveId = wsAfter8.archivedVolumes![0].id;
@@ -580,7 +581,10 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
       // Seed an archived old NPC (`铁匠老周`, alias `周铁匠`) + apply human edits via `updateBranchWorkspace`
       const { workspace: initWs } = await kernel.ctx.storyCrew.getBranchWorkspace(projectId, branchId);
       const editedLead = {
-        ...initWs.codex[0],
+        id: 'cdx_manual_lead',
+        category: 'character' as const,
+        title: '林砚',
+        alwaysActive: true,
         summary: '【作者手写】林砚右臂旧伤未愈，绝不向巡城司低头。',
         detail: '【作者手写详情】身负家传断刀与半张药方。',
       };
@@ -828,8 +832,8 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
 
       // Ch 1 (early calibration): consumes creativeBrief in stablePrefixPrompt & calibration refs in dynamicUserPrompt; NEVER catalog_meta!
       await kernel.ctx.storyCrew.produceNextChapter(projectId, branchId);
-      const call1 = writerCalls.filter((c) => c.chapterNumber === 1)[0];
-      expect(call1.stablePrefixPrompt).toContain('【创作简报 · creative_brief】');
+      const call1 = writerCalls.filter((c) => c.chapterNumber === 1).at(-1)!;
+      expect(call1.stablePrefixPrompt).toContain('=== 创作简报 ===');
       expect(call1.stablePrefixPrompt).toContain(SECRET_BRIEF_TOKEN);
       expect(call1.dynamicUserPrompt).toContain('=== 采风参考语感');
       expect(call1.dynamicUserPrompt).not.toContain(SECRET_CATALOG_TOKEN);

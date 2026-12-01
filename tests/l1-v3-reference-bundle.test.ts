@@ -27,6 +27,7 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     await fs.rm(dir, { recursive: true, force: true });
@@ -390,6 +391,16 @@ tags: 古风, 江湖, 剑客, 夜雨
   });
 
   it('6. 无匹配真实原文时的现代类型路线：明确标签区分可选原创试音与真实材料，且无硬编码现代作品剧情', async () => {
+    vi.stubEnv('NOVEL_HARNESS_ORIGINAL_CALIBRATION', undefined);
+    const defaultBundle = await buildReferenceBundle('现代都市 克制日常 雨夜 留白', undefined, {
+      enableOnlineLookup: false, disableLocalCorpus: true,
+    });
+    expect(defaultBundle.items).toEqual([]);
+    const explicitBundle = await buildReferenceBundle('现代都市 克制日常 雨夜 留白', undefined, {
+      enableOnlineLookup: false, disableLocalCorpus: true, enableOriginalCalibrationFallback: true,
+    });
+    expect(explicitBundle.items.filter(isOriginalCalibrationItem)).toHaveLength(1);
+    vi.stubEnv('NOVEL_HARNESS_ORIGINAL_CALIBRATION', 'true');
     // Case A: Modern genre signals directly in seed -> attaches 1 clearly labeled optional original_calibration
     const modernUrban = await buildReferenceBundle('现代都市 克制日常 雨夜 留白', undefined, {
       enableOnlineLookup: false,

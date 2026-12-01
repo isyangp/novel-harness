@@ -518,10 +518,11 @@ describe('L2 v3.1 独立集成验收：真 HTTP/SSE 请求捕获（追问 / 语�
     expect(commitCapture.userPrompt).toContain('把找回的三枚硬币揣进兜里');
     expect(commitCapture.userPrompt).not.toContain('（用户选择“随缘，直接翻开第一页”，请按原始灵感神韵自然发挥）');
 
-    // Verify Root workspace persisted creativeBrief & referenceBundle
+    // Verify Root workspace persisted reader intent and the reference bundle.
     const wsRes = await httpJson(serverUrl, 'GET', `/api/projects/${projectId}/workspace`);
     expect(wsRes.status).toBe(200);
-    expect(wsRes.data.workspace.creativeBrief).toContain('绝不强行降智反派');
+    expect(wsRes.data.workspace.creativeBrief).toBe('');
+    expect(wsRes.data.workspace.readerIntent.confirmedPreferences.join('\n')).toContain('不要强行降智反派');
     expect(wsRes.data.workspace.referenceBundle?.items?.some((i: any) => i.kind === 'user_excerpt')).toBe(true);
   });
 
@@ -553,7 +554,7 @@ describe('L2 v3.1 独立集成验收：真 HTTP/SSE 请求捕获（追问 / 语�
           }),
         };
       }
-      if (req.userPrompt.includes('【用户原始输入】')) {
+      if (req.userPrompt.includes('【读者原始灵感】')) {
         return {
           content: JSON.stringify({
             bookTitle: '雪夜孤枪',
@@ -653,7 +654,10 @@ describe('L2 v3.1 独立集成验收：真 HTTP/SSE 请求捕获（追问 / 语�
       source: 'wikipedia:zh:水浒传',
     });
     await httpJson(serverUrl, 'PUT', `/api/projects/${projectId}/workspace`, {
-      patch: { referenceBundle: augmentedBundle },
+      patch: {
+        referenceBundle: augmentedBundle,
+        creativeBrief: 'CREATIVE_BRIEF_SENTINEL_V31：让对话跟着人物的盘算走。',
+      },
     });
 
     // 1. Stream Chapter 1 via REAL SSE endpoint
@@ -665,7 +669,7 @@ describe('L2 v3.1 独立集成验收：真 HTTP/SSE 请求捕获（追问 / 语�
 
     const writerCapturesAfterCh1 = mockOpenAi.captured.filter((c) => c.stream);
     expect(writerCapturesAfterCh1.length).toBeGreaterThanOrEqual(1);
-    const ch1Req = writerCapturesAfterCh1[0]!;
+    const ch1Req = writerCapturesAfterCh1.filter((c) => c.userPrompt.includes('# 第1章')).at(-1)!;
     // Creative brief in stablePrefixPrompt!
     expect(ch1Req.systemPrompt).toContain('CREATIVE_BRIEF_SENTINEL_V31');
     // User excerpt & public domain excerpt reached hot-path writer!
@@ -678,7 +682,7 @@ describe('L2 v3.1 独立集成验收：真 HTTP/SSE 请求捕获（追问 / 语�
     // 2. Wait for detached cold path + background LookAhead preproduction of Chapter 2!
     await waitForLookAheadReady(serverUrl, projectId, 2);
 
-    const ch2LookAheadReq = mockOpenAi.captured.filter((c) => c.stream)[1]!;
+    const ch2LookAheadReq = mockOpenAi.captured.find((c) => c.stream && c.userPrompt.includes('# 第2章'))!;
     expect(ch2LookAheadReq).toBeDefined();
     // Prefix Cache integrity: LookAhead Ch2 systemPrompt is BYTE-IDENTICAL to Hot-Path Ch1!
     expect(ch2LookAheadReq.systemPrompt).toBe(ch1Req.systemPrompt);
@@ -747,7 +751,7 @@ describe('L2 v3.1 独立集成验收：真 HTTP/SSE 请求捕获（追问 / 语�
           }),
         };
       }
-      if (req.userPrompt.includes('【用户原始输入】')) {
+      if (req.userPrompt.includes('【读者原始灵感】')) {
         return {
           content: JSON.stringify({
             bookTitle: '沉铃记',
@@ -798,6 +802,13 @@ describe('L2 v3.1 独立集成验收：真 HTTP/SSE 请求捕获（追问 / 语�
             codexUpserts:
               chNum === 1
                 ? [
+                    {
+                      category: 'character',
+                      title: '沈昭',
+                      aliases: ['阿昭'],
+                      summary: '河岸旧渡口守夜人，正在查沉水古铃的来历。',
+                      alwaysActive: true,
+                    },
                     {
                       category: 'thread_anchor',
                       title: '沉水古铃',
@@ -880,7 +891,11 @@ describe('L2 v3.1 独立集成验收：真 HTTP/SSE 请求捕获（追问 / 语�
       e.title === '沈昭' ? { ...e, summary: 'ROOT_MANUAL_LOCKED_SUMMARY_沈昭' } : e,
     );
     await httpJson(url1, 'PUT', `/api/projects/${projectId}/workspace`, {
-      patch: { codex: editedCodex, whisperMd: 'ROOT_MANUAL_WHISPER_DO_NOT_ERASE' },
+      patch: {
+        codex: editedCodex,
+        whisperMd: 'ROOT_MANUAL_WHISPER_DO_NOT_ERASE',
+        creativeBrief: '保持悬疑实证感与伏笔前后呼应。',
+      },
     });
 
     // Write Ch 2 & Ch 3 (Ch 3 triggers volumeTransition!)

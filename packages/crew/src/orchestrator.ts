@@ -39,6 +39,8 @@ import {
   contextAssemblerPlugin,
   getActiveRecentProseMode,
   getTargetRecentProseWindow,
+  MAX_RECENT_FULL_CHAPTERS,
+  type RecentProseMode,
   type RecentChapterInput,
 } from './harness/contextAssembler.js';
 import { applyWorkspacePatch } from './harness/workspaceEdits.js';
@@ -197,22 +199,219 @@ function aggregateTelemetry(steps: StepTelemetry[], ngRetries: number): ChapterT
   };
 }
 
+const MAX_UNCLAIMED_CH1_PRESTREAMS = 8;
+const UNCLAIMED_CH1_PRESTREAM_TTL_MS = 15 * 60_000;
+
+interface Ch1PrestreamEntry {
+  projectId: string;
+  branchId: string;
+  generationFingerprint: string;
+  baseRevision: number;
+  recentProseMode: RecentProseMode;
+  abortController: AbortController;
+  chunks: string[];
+  listeners: Set<(chunk: string) => void>;
+  status: 'running' | 'completed' | 'failed' | 'aborted';
+  chapter?: ChapterNode;
+  error?: unknown;
+  attached: boolean;
+  expirationTimer?: ReturnType<typeof setTimeout>;
+  promise: Promise<ChapterNode | null>;
+}
+
 export class StoryCrewOrchestrator extends Service {
-  /** Tracks background cold-path scribe/dispatcher tasks per project+branch so rapid next-chapter reads never race. */
-  private readonly inFlightColdPaths = new Map<string, Promise<void>>();
+  private readonly inFlightColdPaths = new Map<string, {
+    projectId: string;
+    abortController: AbortController;
+    promise: Promise<void>;
+  }>();
+  private readonly inFlightCh1Prestreams = new Map<string, Ch1PrestreamEntry>();
 
   constructor(ctx: Context) {
     super(ctx, 'storyCrew');
+
+    ctx.on('model-router:config-updated', () => {
+      const router = this.ctx.modelRouter;
+      const fingerprint = router.getLookAheadGenerationFingerprint();
+      const { lookAheadEnabled } = router.getConfig();
+      for (const entry of this.inFlightCh1Prestreams.values()) {
+        if (!entry.attached && (!lookAheadEnabled || entry.generationFingerprint !== fingerprint)) {
+          this.cancelChapter1Prestream(entry);
+        }
+      }
+    });
+    ctx.effect(() => () => {
+      for (const entry of this.inFlightCh1Prestreams.values()) this.cancelChapter1Prestream(entry);
+      for (const entry of this.inFlightColdPaths.values()) entry.abortController.abort();
+      this.inFlightColdPaths.clear();
+    });
   }
 
-  private coldPathKey(projectId: string, branchId: string): string {
+  private backgroundKey(projectId: string, branchId: string): string {
     return `${projectId}::${branchId}`;
   }
 
   async waitForColdPath(projectId: string, branchId: string): Promise<void> {
-    const pending = this.inFlightColdPaths.get(this.coldPathKey(projectId, branchId));
-    if (pending) {
-      await pending.catch(() => {});
+    await this.inFlightColdPaths.get(this.backgroundKey(projectId, branchId))?.promise;
+  }
+
+  private cancelChapter1Prestream(entry: Ch1PrestreamEntry, reason?: unknown): void {
+    const key = this.backgroundKey(entry.projectId, entry.branchId);
+    if (this.inFlightCh1Prestreams.get(key) === entry) this.inFlightCh1Prestreams.delete(key);
+    clearTimeout(entry.expirationTimer);
+    entry.expirationTimer = undefined;
+    entry.status = 'aborted';
+    entry.listeners.clear();
+    entry.chunks.length = 0;
+    entry.abortController.abort(reason);
+  }
+
+  invalidateChapter1Prestream(projectId: string, branchId?: string): void {
+    for (const entry of this.inFlightCh1Prestreams.values()) {
+      if (entry.projectId === projectId && (branchId === undefined || entry.branchId === branchId)) {
+        this.cancelChapter1Prestream(entry);
+      }
+    }
+  }
+
+  cancelProjectBackgroundWork(projectId: string): void {
+    this.invalidateChapter1Prestream(projectId);
+    this.ctx.lookAhead.cancelProject(projectId);
+    for (const [key, entry] of this.inFlightColdPaths) {
+      if (entry.projectId === projectId) {
+        entry.abortController.abort();
+        this.inFlightColdPaths.delete(key);
+      }
+    }
+  }
+
+  private invalidateUnclaimedChapter1Prestream(projectId: string, branchId: string): void {
+    const entry = this.inFlightCh1Prestreams.get(this.backgroundKey(projectId, branchId));
+    if (entry && !entry.attached) this.cancelChapter1Prestream(entry);
+  }
+
+  private startChapter1Prestream(project: StoryProject, branchId: string, baseSnapshot: WorldSnapshot): void {
+    const key = this.backgroundKey(project.id, branchId);
+    const unclaimed = [...this.inFlightCh1Prestreams.values()].filter((entry) => !entry.attached);
+    if (unclaimed.length >= MAX_UNCLAIMED_CH1_PRESTREAMS) {
+      this.cancelChapter1Prestream(unclaimed[0]);
+    }
+
+    const entry: Ch1PrestreamEntry = {
+      projectId: project.id,
+      branchId,
+      generationFingerprint: this.ctx.modelRouter.getLookAheadGenerationFingerprint(),
+      baseRevision: this.ctx.canon.getBranchRevision(branchId),
+      recentProseMode: getActiveRecentProseMode(),
+      abortController: new AbortController(),
+      chunks: [],
+      listeners: new Set(),
+      status: 'running',
+      attached: false,
+      promise: Promise.resolve(null),
+    };
+    this.inFlightCh1Prestreams.set(key, entry);
+    entry.expirationTimer = setTimeout(() => {
+      if (!entry.attached) this.cancelChapter1Prestream(entry);
+    }, UNCLAIMED_CH1_PRESTREAM_TTL_MS).unref();
+
+    entry.promise = this.runV3MinimalPipeline({
+      project,
+      branchId,
+      baseSnapshot,
+      parentChapterId: null,
+      nextChapterNumber: 1,
+      runColdPathInline: false,
+      signal: entry.abortController.signal,
+      callbacks: {
+        onToken: (chunk) => {
+          if (entry.abortController.signal.aborted) return;
+          entry.chunks.push(chunk);
+          for (const listener of entry.listeners) listener(chunk);
+        },
+      },
+    }).then((chapter) => {
+      if (entry.abortController.signal.aborted) return null;
+      entry.chapter = chapter;
+      entry.status = 'completed';
+      if (!entry.attached) entry.chunks.length = 0;
+      return chapter;
+    }).catch((error: unknown) => {
+      if (entry.abortController.signal.aborted) return null;
+      entry.status = 'failed';
+      entry.error = error;
+      if (!entry.attached) this.cancelChapter1Prestream(entry);
+      return null;
+    });
+  }
+
+  private async claimChapter1Prestream(
+    projectId: string,
+    branchId: string,
+    callbacks?: ModelStreamCallbacks,
+    signal?: AbortSignal,
+  ): Promise<ChapterNode | null> {
+    signal?.throwIfAborted();
+    const key = this.backgroundKey(projectId, branchId);
+    const entry = this.inFlightCh1Prestreams.get(key);
+    if (!entry) return null;
+    if (entry.attached) throw new Error('本分支的第一章正在生成');
+    if (
+      (entry.status !== 'running' && entry.status !== 'completed') ||
+      !this.ctx.modelRouter.getConfig().lookAheadEnabled ||
+      entry.generationFingerprint !== this.ctx.modelRouter.getLookAheadGenerationFingerprint() ||
+      entry.baseRevision !== this.ctx.canon.getBranchRevision(branchId) ||
+      entry.recentProseMode !== getActiveRecentProseMode()
+    ) {
+      this.cancelChapter1Prestream(entry);
+      return null;
+    }
+
+    entry.attached = true;
+    clearTimeout(entry.expirationTimer);
+    entry.expirationTimer = undefined;
+    const onToken = callbacks?.onToken;
+    const forwardToken = (chunk: string) => {
+      try {
+        onToken?.(chunk);
+      } catch (error) {
+        this.cancelChapter1Prestream(entry, error);
+      }
+    };
+    const entrySignal = entry.abortController.signal;
+    const onCallerAbort = () => this.cancelChapter1Prestream(entry);
+    let onEntryAbort: (() => void) | undefined;
+    signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+    try {
+      if (entry.status === 'completed' && entry.chapter) {
+        forwardToken(`# ${entry.chapter.title}\n\n${entry.chapter.content}`);
+        entrySignal.throwIfAborted();
+        return entry.chapter;
+      }
+
+      const buffered = entry.chunks.join('');
+      if (buffered) forwardToken(buffered);
+      entrySignal.throwIfAborted();
+      entry.listeners.add(forwardToken);
+      const aborted = new Promise<never>((_, reject) => {
+        onEntryAbort = () => reject(entrySignal.reason);
+        entrySignal.addEventListener('abort', onEntryAbort, { once: true });
+      });
+      const chapter = await Promise.race([entry.promise, aborted]);
+      entrySignal.throwIfAborted();
+      if (!chapter && entry.chunks.length && onToken) throw entry.error;
+      if (!chapter && this.inFlightCh1Prestreams.get(key) === entry) this.inFlightCh1Prestreams.delete(key);
+      if (chapter && !entry.chunks.length) forwardToken(`# ${chapter.title}\n\n${chapter.content}`);
+      entrySignal.throwIfAborted();
+      return chapter;
+    } catch (error) {
+      this.cancelChapter1Prestream(entry);
+      throw error;
+    } finally {
+      entry.listeners.delete(forwardToken);
+      signal?.removeEventListener('abort', onCallerAbort);
+      if (onEntryAbort) entrySignal.removeEventListener('abort', onEntryAbort);
     }
   }
 
@@ -321,13 +520,17 @@ export class StoryCrewOrchestrator extends Service {
       foreshadowing: [],
       futureBeats: [],
       pendingDirectives: [],
-      recentSummary: committed.epigraph,
+      recentSummary: '',
       schemaVersion: 3,
       workspace: committed.workspace,
     };
 
     throwIfIntakeAborted(params.signal);
     this.ctx.canon.createProject(project, mainBranch, snapshot);
+
+    if (this.ctx.modelRouter.getConfig().lookAheadEnabled && this.isV3WorkspaceProject(project, snapshot)) {
+      this.startChapter1Prestream(project, branchId, snapshot);
+    }
 
     return {
       project,
@@ -349,11 +552,13 @@ export class StoryCrewOrchestrator extends Service {
     if (lineage.length === 0) return [];
     const parentIdx = lineage.findIndex((ch) => ch.id === parentChapterId);
     const bounded = parentIdx >= 0 ? lineage.slice(0, parentIdx + 1) : lineage;
-    return bounded.slice(-2).map((ch) => ({
-      chapterNumber: ch.chapterNumber,
-      title: ch.title,
-      content: ch.content,
-    }));
+    return bounded
+      .slice(-(MAX_RECENT_FULL_CHAPTERS + 2))
+      .map((ch) => ({
+        chapterNumber: ch.chapterNumber,
+        title: ch.title,
+        content: ch.content,
+      }));
   }
 
   /**
@@ -476,6 +681,7 @@ export class StoryCrewOrchestrator extends Service {
     const task = scribeRes.pendingCompaction ?? scribeRes.workspace.pendingCompaction;
     if (task) {
       const archived = await this.applyChapterCompaction(chapter, scribeRes.workspace, task, signal);
+      if (signal?.aborted) return chapter;
       if (isStoredInCanon) {
         this.ctx.canon.updateChapter(chapter);
         if (archived) this.recordChapterCompaction(chapter, archived);
@@ -492,6 +698,7 @@ export class StoryCrewOrchestrator extends Service {
         signal,
       });
 
+      if (signal?.aborted) return chapter;
       chapter.worldSnapshot.workspace = dispatchRes.workspace;
       chapter.dispatcherTriggered = dispatchRes.triggered;
       chapter.telemetry = aggregateTelemetry(
@@ -564,7 +771,7 @@ export class StoryCrewOrchestrator extends Service {
         chapterId: chapter.id,
         volumeTransitionTriggered: chapter.volumeTransitionTriggered,
         archivedVolumeId: archived.id,
-        recentProseWindowChapters: workspace.recentProseWindowChapters ?? 2,
+        recentProseWindowChapters: getTargetRecentProseWindow(workspace),
         milestonesLength: workspace.volumeMilestonesMd.length,
         remainingSummaries: workspace.recentSummaries.length,
       },
@@ -612,6 +819,7 @@ export class StoryCrewOrchestrator extends Service {
 
     const recentChapters = this.collectV3RecentChapters(branchId, parentChapterId);
     const recentProseTail = recentChapters
+      .slice(-2)
       .map((ch) => `【${ch.title}】\n${ch.content}`)
       .join('\n\n')
       .slice(-1800);
@@ -701,11 +909,12 @@ export class StoryCrewOrchestrator extends Service {
 
     const targetBranchId = options?.branchId || project.activeBranchId;
     const branch = this.ctx.canon.getBranch(targetBranchId);
-    if (!branch) throw new Error(`分支不存在: ${targetBranchId}`);
+    if (!branch || branch.projectId !== projectId) throw new Error(`分支不存在: ${targetBranchId}`);
 
     // Ensure any previous chapter's background scribe has finished before reading active snapshot
     await this.waitForColdPath(projectId, targetBranchId);
 
+    options?.signal?.throwIfAborted();
     const lineage = this.ctx.canon.getChapterLineage(targetBranchId);
     const parentChapter = lineage[lineage.length - 1] ?? null;
     const parentChapterId = parentChapter?.id ?? null;
@@ -724,9 +933,7 @@ export class StoryCrewOrchestrator extends Service {
     if (preproduced && this.isV3WorkspaceProject(project, preproduced.worldSnapshot)) {
       const activeMode = getActiveRecentProseMode();
       const preproducedMode = preproduced.recentProseMode ?? 'legacy_tail';
-      const expectedWindow = baseSnapshot.workspace
-        ? getTargetRecentProseWindow(baseSnapshot.workspace)
-        : 2;
+      const expectedWindow = getTargetRecentProseWindow(baseSnapshot.workspace);
       const preproducedWindow = preproduced.recentProseWindowChapters ?? 2;
       if (
         preproducedMode !== activeMode ||
@@ -754,7 +961,7 @@ export class StoryCrewOrchestrator extends Service {
             chapterId: preproduced.id,
             volumeTransitionTriggered: Boolean(preproduced.volumeTransitionTriggered),
             archivedVolumeId: latestArchive?.id,
-            recentProseWindowChapters: ws.recentProseWindowChapters ?? 2,
+            recentProseWindowChapters: getTargetRecentProseWindow(ws),
             milestonesLength: ws.volumeMilestonesMd.length,
             remainingSummaries: ws.recentSummaries.length,
             fromPreproduced: true,
@@ -775,7 +982,17 @@ export class StoryCrewOrchestrator extends Service {
     // 2. v3 `webnovel-flow` hot-path + async cold-path
     if (this.isV3WorkspaceProject(project, baseSnapshot)) {
       const startRevision = this.ctx.canon.getBranchRevision(targetBranchId);
-      const chapter = await this.runV3MinimalPipeline({
+      const prestreamed = parentChapterId === null
+        ? await this.claimChapter1Prestream(projectId, targetBranchId, options?.callbacks, options?.signal)
+        : null;
+      const key = this.backgroundKey(projectId, targetBranchId);
+      if (prestreamed) {
+        const entry = this.inFlightCh1Prestreams.get(key);
+        if (entry?.chapter !== prestreamed) throw new DOMException('Aborted', 'AbortError');
+        this.inFlightCh1Prestreams.delete(key);
+      }
+      options?.signal?.throwIfAborted();
+      const chapter = prestreamed ?? await this.runV3MinimalPipeline({
         project,
         branchId: targetBranchId,
         baseSnapshot,
@@ -785,6 +1002,13 @@ export class StoryCrewOrchestrator extends Service {
         signal: options?.signal,
         runColdPathInline: false,
       });
+
+      options?.signal?.throwIfAborted();
+      const currentBranch = this.ctx.canon.getBranch(targetBranchId);
+      const currentHeadId = currentBranch?.headChapterId ?? currentBranch?.forkFromChapterId ?? null;
+      if (!currentBranch || currentHeadId !== parentChapterId) {
+        throw new Error('分支已更新，请重新翻页');
+      }
 
       // Preserve any concurrent manual workspace edits or reader notes saved while streaming!
       const latestRevision = this.ctx.canon.getBranchRevision(targetBranchId);
@@ -799,30 +1023,35 @@ export class StoryCrewOrchestrator extends Service {
       }
 
       this.ctx.canon.appendChapter(chapter);
-      project.updatedAt = new Date().toISOString();
-      this.ctx.canon.updateProject(project);
+      const latestProject = this.ctx.canon.getProject(projectId) ?? project;
+      this.ctx.canon.updateProject({ ...latestProject, updatedAt: new Date().toISOString() });
+      this.ctx.canon.appendEvent(projectId, targetBranchId, chapter.chapterNumber, 'CHAPTER_GENERATED', {
+        chapterId: chapter.id,
+      });
 
-      const key = this.coldPathKey(projectId, targetBranchId);
+      const abortController = new AbortController();
       const coldTask = this.executeV3ColdPath({
         project,
         branchId: targetBranchId,
         chapter,
         scheduleLookAhead: true,
+        signal: abortController.signal,
       })
         .then(() => undefined)
         .catch((err) => {
-          console.error('[NovelHarness v3 ColdPath Error]', err);
+          if (!abortController.signal.aborted) console.error('[NovelHarness v3 ColdPath Error]', err);
         })
         .finally(() => {
-          if (this.inFlightColdPaths.get(key) === coldTask) {
+          if (this.inFlightColdPaths.get(key)?.promise === coldTask) {
             this.inFlightColdPaths.delete(key);
           }
         });
 
-      this.inFlightColdPaths.set(key, coldTask);
+      this.inFlightColdPaths.set(key, { projectId, abortController, promise: coldTask });
 
       if (options?.awaitColdPath) {
         await coldTask;
+        abortController.signal.throwIfAborted();
         return this.ctx.canon.getChapter(chapter.id) ?? chapter;
       }
 
@@ -885,6 +1114,7 @@ export class StoryCrewOrchestrator extends Service {
       branchId,
       readerNote,
     );
+    this.invalidateUnclaimedChapter1Prestream(params.projectId, branchId);
     this.ctx.lookAhead.invalidate(params.projectId, branchId, revision);
 
     let dispatchedWorkspace = workspace;
@@ -1004,6 +1234,7 @@ export class StoryCrewOrchestrator extends Service {
       );
     }
     const { revision } = saved;
+    this.invalidateUnclaimedChapter1Prestream(params.projectId, targetBranchId);
     this.ctx.lookAhead.invalidate(params.projectId, targetBranchId, revision);
 
     const lineage = this.ctx.canon.getChapterLineage(targetBranchId);

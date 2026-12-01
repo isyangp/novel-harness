@@ -11,6 +11,11 @@ import type {
 } from '@novel-harness/contracts';
 import '@novel-harness/kernel';
 import { invokeStructuredJson } from '../utils/llmJson.js';
+import {
+  STAND_IN_COMPANION_NAME,
+  STAND_IN_GUEST_NAMES,
+  STAND_IN_LEAD_NAME,
+} from './directStreamWriter.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -41,6 +46,7 @@ export interface ScribeVolumeTransitionSignal {
 
 export interface ScribeExtractionPayload {
   chapterSummary: string;
+  emergentSoulMd?: string;
   chapterKeyQuotes?: Array<{ quote: string; note?: string }>;
   codexUpserts: ScribeUpsertItem[];
   wovenReaderNoteIds: string[];
@@ -417,6 +423,12 @@ function extractSampleQuoteFromProse(chapterContent: string): string | undefined
   return sentences[0];
 }
 
+function excerptForStandInSoul(chapterContent: string): string {
+  const excerpt = chapterContent.trim().slice(0, 260);
+  const sentenceEnd = Math.max(excerpt.lastIndexOf('。'), excerpt.lastIndexOf('！'), excerpt.lastIndexOf('？'));
+  return sentenceEnd >= 119 ? excerpt.slice(0, sentenceEnd + 1) : excerpt;
+}
+
 function buildStandInScribeExtraction(params: {
   workspace: StoryWorkspaceSnapshot;
   chapterNumber: number;
@@ -424,20 +436,21 @@ function buildStandInScribeExtraction(params: {
   chapterContent: string;
 }): ScribeExtractionPayload {
   const { workspace, chapterNumber, chapterTitle, chapterContent } = params;
-  const npcPool = ['老陈头', '赵掌柜', '沈三爷', '韩七', '周娘子', '陆执事', '陈阿福', '许九'];
-  const mentionedNpc = npcPool.find((n) => chapterContent.includes(n));
   const sampleQuote = extractSampleQuoteFromProse(chapterContent);
-
+  const standInCharacters = [STAND_IN_LEAD_NAME, STAND_IN_COMPANION_NAME, ...STAND_IN_GUEST_NAMES];
+  const paragraphs = chapterContent.trim().split(/\n+/);
   const upserts: ScribeUpsertItem[] = [];
-  if (mentionedNpc) {
+  for (const name of standInCharacters) {
+    const appearance = paragraphs.find((paragraph) => paragraph.includes(name));
+    if (!appearance || workspace.codex.some((entry) => entry.title === name || entry.aliases.includes(name))) {
+      continue;
+    }
     upserts.push({
       category: 'character',
-      title: mentionedNpc,
+      title: name,
       aliases: [],
-      summary: `第${chapterNumber}章新登场的街坊/知情配角，在《${chapterTitle}》中传递了城东新动向。`,
-      detail: `于第${chapterNumber}章傍晚在长街木门外提醒主角城东新来人马、规矩收紧，属于熟悉地方风声的线人型配角。`,
-      keyQuotes: sampleQuote ? [sampleQuote] : [],
-      alwaysActive: false,
+      summary: excerptForStandInSoul(appearance),
+      alwaysActive: name === STAND_IN_LEAD_NAME || name === STAND_IN_COMPANION_NAME,
       status: 'active',
     });
   }
@@ -447,7 +460,7 @@ function buildStandInScribeExtraction(params: {
     .map((n) => n.id);
 
   return {
-    chapterSummary: `第${chapterNumber}章《${chapterTitle}》：${mentionedNpc ? `${mentionedNpc}在长街提醒城东新来人马、规矩骤紧，` : ''}主角表面不动声色却暗中摩挲旧物戒备，与同行者商议应对并决定趁夜探查长街暗流。`,
+    chapterSummary: `第${chapterNumber}章《${chapterTitle}》：${excerptForStandInSoul(chapterContent)}`,
     chapterKeyQuotes: sampleQuote ? [{ quote: sampleQuote, note: '本章关键对白/细节' }] : [],
     codexUpserts: upserts,
     wovenReaderNoteIds: activeNoteIds,
@@ -470,8 +483,8 @@ function buildStandInScribeExtraction(params: {
  */
 export class AsyncScribeService extends Service {
   /** High safety ceiling ONLY to bound unbounded single-volume marathons (never triggers volume shift!). */
-  static readonly SAFETY_SUMMARY_CAP = 15;
-  static readonly SAFETY_KEEP_RECENT = 6;
+  static readonly SAFETY_SUMMARY_CAP = 16;
+  static readonly SAFETY_KEEP_RECENT = 8;
 
   constructor(ctx: Context) {
     super(ctx, 'asyncScribe');
@@ -505,6 +518,8 @@ export class AsyncScribeService extends Service {
       signal,
     } = params;
     const nextWorkspace = structuredClone(workspace);
+    const shouldCrystallizeSoul = !historicalBackfill && !workspace.soulMd.trim() &&
+      !workspace.manualEditedFields?.includes('soulMd');
     const telemetrySteps: StepTelemetry[] = [];
 
     const existingIndex = nextWorkspace.codex
@@ -538,9 +553,11 @@ export class AsyncScribeService extends Service {
 4. \`volumeTransition\`（模型判定换卷）：
    - 取消固定章数切卷！仅当本章**真正完成一个大阶段/核心矛盾收束、准备切换大舞台或开启新一卷**时，才把 \`shouldTransition\` 设为 \`true\` 并说明 \`reason\` 与刚落幕这一卷的 \`volumeTitle\`；
    - 距上次换卷不足 3 章时默认暂缓，只有真正的大阶段跃迁才设 \`isMajorStageJump: true\` 跳过冷却；
-   - \`narrowProseWindow\` 和 \`compactPreviousChapters\` 默认开启。若新卷仍需两章全文或前章摘要仍需保留，分别设为 \`false\`；
+   - \`narrowProseWindow\` 和 \`compactPreviousChapters\` 默认开启。若新卷仍需常规近章窗口或前章摘要仍需保留，分别设为 \`false\`；
    - 常规推进章一律设为 \`false\`！
-5. \`wovenReaderNoteIds\`：若待融入的读者轻纸条意图已在本章自然体现，返回对应 id；否则留空数组。
+5. \`wovenReaderNoteIds\`：若待融入的读者轻纸条意图已在本章自然体现，返回对应 id；否则留空数组。${shouldCrystallizeSoul
+  ? '\n6. `emergentSoulMd`：用 120~260 字归纳本章正文已经写出的叙事口吻、主要人物、眼下矛盾和已出现的世界或力量规则。忠实描述正文，不补写未展示的设定。'
+  : ''}
 
 严格输出合法 JSON（不要 Markdown 代码块围栏或额外说明）。`;
 
@@ -558,7 +575,9 @@ ${chapterContent}
 
 请输出严格 JSON：
 {
-  "chapterSummary": "120~260字平实厚摘要（关键事件、地点、伤势得失、关系/情绪变化、未结牵挂）",
+  "chapterSummary": "120~260字平实厚摘要（关键事件、地点、伤势得失、关系/情绪变化、未结牵挂）",${shouldCrystallizeSoul
+    ? '\n  "emergentSoulMd": "120~260字，从本章正文提炼的本书气质与主轴",'
+    : ''}
   "chapterKeyQuotes": [
     { "quote": "从本章正文一字不差摘录的关键原话", "note": "一句话说明为何重要" }
   ],
@@ -602,7 +621,7 @@ ${chapterContent}
       stablePrefixPrompt,
       dynamicUserPrompt,
       schemaHint:
-        '{ "chapterSummary": string, "chapterKeyQuotes"?: [{ quote, note? }], "codexUpserts": [{ category, title, summary, detail?, keyQuotes?, aliases?, status? }], "wovenReaderNoteIds": string[], "cliffhangerHook": string, "volumeTransition"?: { shouldTransition: boolean, reason?, volumeTitle?, isMajorStageJump?, narrowProseWindow?, compactPreviousChapters? } }',
+        `{ "chapterSummary": string,${shouldCrystallizeSoul ? ' "emergentSoulMd"?: string,' : ''} "chapterKeyQuotes"?: [{ quote, note? }], "codexUpserts": [{ category, title, summary, detail?, keyQuotes?, aliases?, status? }], "wovenReaderNoteIds": string[], "cliffhangerHook": string, "volumeTransition"?: { shouldTransition: boolean, reason?, volumeTitle?, isMajorStageJump?, narrowProseWindow?, compactPreviousChapters? } }`,
       maxTokens: 3600,
       maxRepairRetries: 1,
       lengthTruncationRetry: {
@@ -612,13 +631,15 @@ ${chapterContent}
       },
       signal,
       standInOutputHint: 520,
-      standInFallback: () =>
-        buildStandInScribeExtraction({
+      standInFallback: () => ({
+        ...buildStandInScribeExtraction({
           workspace: nextWorkspace,
           chapterNumber,
           chapterTitle,
           chapterContent,
         }),
+        ...(shouldCrystallizeSoul && { emergentSoulMd: excerptForStandInSoul(chapterContent) }),
+      }),
       validate: (parsed) => {
         if (typeof parsed.chapterSummary !== 'string' || parsed.chapterSummary.trim().length < 8) {
           return { ok: false, reason: '缺少有效的 chapterSummary' };
@@ -695,6 +716,9 @@ ${chapterContent}
           ok: true,
           value: {
             chapterSummary: parsed.chapterSummary.trim(),
+            ...(shouldCrystallizeSoul && typeof parsed.emergentSoulMd === 'string' && {
+              emergentSoulMd: parsed.emergentSoulMd.trim(),
+            }),
             chapterKeyQuotes,
             codexUpserts,
             wovenReaderNoteIds,
@@ -793,6 +817,11 @@ ${chapterContent}
       };
     }
 
+    if (shouldCrystallizeSoul && extracted.data.emergentSoulMd?.trim()) {
+      nextWorkspace.soulMd = extracted.data.emergentSoulMd.trim();
+      nextWorkspace.soulEmergentFromProse = true;
+    }
+
     // 1. Merge free-growing Codex entries with quote verification & manual-edit precedence
     const merged = mergeCodexUpserts({
       existing: nextWorkspace.codex,
@@ -862,17 +891,16 @@ ${chapterContent}
 
     let foldCount = 0;
     if (volumeTransitionTriggered) {
-      nextWorkspace.recentProseWindowChapters = transition.narrowProseWindow === false ? 2 : 1;
+      nextWorkspace.recentProseWindowChapters = transition.narrowProseWindow === false ? undefined : 1;
       nextWorkspace.lastVolumeTransitionChapter = chapterNumber;
       if (transition.compactPreviousChapters !== false) {
         foldCount = nextWorkspace.recentSummaries.length - 1;
       }
     } else {
       if (nextWorkspace.recentProseWindowChapters === 1 && chapterNumber > (lastTransition ?? 0)) {
-        nextWorkspace.recentProseWindowChapters = 2;
+        delete nextWorkspace.recentProseWindowChapters;
       }
-      if (!transition?.shouldTransition &&
-          nextWorkspace.recentSummaries.length >= AsyncScribeService.SAFETY_SUMMARY_CAP) {
+      if (nextWorkspace.recentSummaries.length >= AsyncScribeService.SAFETY_SUMMARY_CAP) {
         foldCount = nextWorkspace.recentSummaries.length - AsyncScribeService.SAFETY_KEEP_RECENT;
       }
     }
@@ -1048,7 +1076,7 @@ ${workspace.volumeMilestonesMd || '（暂无）'}
             };
           }
           if (
-            entry.status === 'active' &&
+            entry.status === 'active' && entry.category !== 'thread_anchor' &&
             currentChapterNumber - entry.lastMentionedChapter >= 8
           ) {
             archivedCodexEntries.push({ id: entry.id, previousStatus: entry.status });

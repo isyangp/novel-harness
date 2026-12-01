@@ -537,13 +537,24 @@ export interface StoryVibeProfile {
   preset: ReadingVibePreset;
   label: string;
   titleStyle: string;
-  openingHookGoal: string;
+  openingHookGoal?: string;
   omitEpigraph?: boolean;
+}
+
+export interface ReaderIntentSeed {
+  /** Exact user input seed from lobby/intake, preserved verbatim. */
+  sourceQuery: string;
+  /** Verbatim plain-language answers and choices confirmed during intake. */
+  confirmedPreferences: string[];
+  /** True when the reader skipped the remaining intake. */
+  hasExplicitSkip?: boolean;
 }
 
 export interface StoryWorkspaceSnapshot {
   version: 3;
   soulMd: string;
+  readerIntent?: ReaderIntentSeed;
+  soulEmergentFromProse?: boolean;
   /** 专业创作简报：由采风结果转译出的明确要求、偏好优先级、弱推断与可发挥余地 */
   creativeBrief?: string;
   /** 开书时确定的读感，作为跨章写作前缀的一部分 */
@@ -557,8 +568,8 @@ export interface StoryWorkspaceSnapshot {
   /** 可恢复的卷志归档（保留完整折叠前摘要与原话） */
   archivedVolumes?: ArchivedVolumeRecord[];
   pendingCompaction?: PendingCompactionTask;
-  /** 模型判定卷转换后的近章窗口大小：常规为 2 章，卷转换后紧邻新章收窄为 1 章 */
-  recentProseWindowChapters?: 1 | 2;
+  /** 模型判定卷转换后的近章窗口大小：常规最多 8 章，卷转换后紧邻新章收窄为 1 章 */
+  recentProseWindowChapters?: number;
   /** 最近一次触发卷转换的章节号 */
   lastVolumeTransitionChapter?: number;
   /** 人工编辑过的顶层字段（后台冷路径不得静默覆写） */
@@ -751,6 +762,8 @@ export type CanonEventType =
   | 'PROJECT_CREATED'
   | 'PILOT_SELECTED'
   | 'CHAPTER_CANONIZED'
+  | 'CHAPTER_GENERATED'
+
   | 'DIRECTOR_NOTE_ADDED'
   | 'FUTURE_BEAT_PINNED'
   | 'MANUAL_STATE_PATCH'
@@ -904,7 +917,7 @@ export interface ChapterNode {
   streamed?: boolean;
   /** v3 续写策略与窗口校验元数据（缺失兼容 legacy_tail；Reader 视图剥离） */
   recentProseMode?: 'legacy_tail' | 'recent_full';
-  recentProseWindowChapters?: 1 | 2;
+  recentProseWindowChapters?: number;
   /** 本章冷路径是否由模型判定发生卷转换（Reader 视图剥离） */
   volumeTransitionTriggered?: boolean;
   /** 冷路径记账状态：失败时标记可重试/可恢复，绝不以假模板冒充成功（Reader 视图剥离） */
@@ -954,6 +967,7 @@ export interface ProviderEndpointConfig {
   binaryPath?: string;
   /** 推理强度档位（支持 Codex / Antigravity 等本机订阅引擎） */
   reasoningEffort?: LocalRuntimeReasoningEffort;
+  timeoutMs?: number;
   /** 运行形态覆盖（auto 自动优选 / cli / app_server / sdk_sidecar） */
   runtimeMode?: LocalRuntimeMode;
   defaultModel: string;

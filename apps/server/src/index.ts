@@ -286,13 +286,12 @@ export async function createNovelHarnessServer(options?: {
           sendJson(res, 400, { error: '请输入你想开启故事的灵感、书名、角色或一句画面' });
           return;
         }
-        const trimmedQuery = body.query.trim();
-        const started = await kernel.ctx.storyCrew.startEmpathyIntake(trimmedQuery, {
+        const started = await kernel.ctx.storyCrew.startEmpathyIntake(body.query, {
           userExcerpt: body.userExcerpt,
           flowMode: body.flowMode,
           maxRounds: body.maxRounds,
         });
-        rememberIntakeQuery(started.session.id, trimmedQuery);
+        rememberIntakeQuery(started.session.id, body.query);
         sendJson(res, 200, { session: started.session });
         return;
       }
@@ -326,18 +325,15 @@ export async function createNovelHarnessServer(options?: {
           choices?: EmpathyIntakeChoice[];
           skipAll?: boolean;
         }>(req);
+        const rawQuery = (body.sessionId ? intakeSessionQueries.get(body.sessionId) : undefined) ??
+          body.queryFallback;
         const result = await kernel.ctx.storyCrew.commitEmpathyIntake({
           sessionId: body.sessionId,
-          queryFallback: body.queryFallback,
+          queryFallback: rawQuery,
           userExcerpt: body.userExcerpt,
           choices: body.choices,
           skipAll: body.skipAll,
         });
-
-        const rawQuery =
-          (body.sessionId ? intakeSessionQueries.get(body.sessionId) : undefined) ||
-          body.queryFallback?.trim() ||
-          '';
         const extraWhispers: string[] = [];
         for (const ch of body.choices ?? []) {
           if (ch.skipped) continue;
@@ -349,7 +345,7 @@ export async function createNovelHarnessServer(options?: {
             if (ans.textValue?.trim()) extraWhispers.push(ans.textValue.trim());
           }
         }
-        const keywords = extractInspirationKeywords(rawQuery, extraWhispers);
+        const keywords = extractInspirationKeywords(rawQuery ?? '', extraWhispers);
         const commitModel = extractRealModelFromSteps(result.telemetrySteps);
         const stored = kernel.canon.getProject(result.project.id);
         if (stored) {
@@ -412,6 +408,7 @@ export async function createNovelHarnessServer(options?: {
         const deletedIds: string[] = [];
         for (const id of ids) {
           if (kernel.canon.getProject(id)) {
+            kernel.ctx.storyCrew.cancelProjectBackgroundWork(id);
             kernel.canon.deleteProject(id);
             deletedIds.push(id);
           }
@@ -509,6 +506,7 @@ export async function createNovelHarnessServer(options?: {
         }
 
         if (method === 'DELETE' && subPath === '') {
+          kernel.ctx.storyCrew.cancelProjectBackgroundWork(projectId);
           kernel.canon.deleteProject(projectId);
           sendJson(res, 200, {
             deleted: true,
@@ -524,7 +522,7 @@ export async function createNovelHarnessServer(options?: {
             url.searchParams.get('mode') === 'root' || body.mode === 'root' ? 'root' : 'reader';
 
           const abortController = new AbortController();
-          req.on?.('close', () => {
+          res.once?.('close', () => {
             if (!res.writableEnded) {
               abortController.abort();
             }

@@ -163,6 +163,15 @@ export class LookAheadQueueService extends Service {
     });
   }
 
+  cancelProject(projectId: string): void {
+    for (const [key, job] of this.jobs) {
+      if (job.projectId !== projectId) continue;
+      this.controllers.get(key)?.abort();
+      this.controllers.delete(key);
+      this.jobs.delete(key);
+    }
+  }
+
   invalidateAll(): void {
     this.disposeAll();
     this.store.clearAllPreproducedChapters();

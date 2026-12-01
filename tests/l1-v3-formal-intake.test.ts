@@ -115,7 +115,7 @@ describe('v3 正式开书动态采风端到端测试（多题型 / 合并独立�
     expect(built.answers?.[3]).toMatchObject({
       questionId: 'q_t',
       kind: 'text',
-      textValue: '主角别降智',
+      textValue: '  主角别降智  ',
     });
 
     // Skip anytime preserves Round 1 confirmed + Round 2 partial current page
@@ -165,108 +165,60 @@ describe('v3 正式开书动态采风端到端测试（多题型 / 合并独立�
     expect(sources[1]!.sourceUrl).toBe('https://zh.wikisource.org/wiki/test');
   });
 
-  it('2. 离线引擎端到端（/start -> /turn -> /commit）：歧义诚实追问、按历史动态分支、模型收束，产出 creativeBrief 与 referenceBundle', async () => {
+  it('2. 离线采风在一屏澄清作品方向，保存回答和原文后即可开书', async () => {
     const handle = await createNovelHarnessServer({ listen: false, dbPath: ':memory:' });
     handle.kernel.router.updateConfig({ lookAheadEnabled: false });
 
     try {
-      // Step 1: Ambiguous author-only seed -> honest disambiguation + merged screen
-      const startRes = await handle.dispatch('POST', '/api/intake/start', {
-        query: '愤怒的香蕉',
-      });
-      expect(startRes.status).toBe(200);
-      const s1 = startRes.data.session;
-      expect(s1.flowMode).toBe('formal');
-      expect(s1.hasAmbiguity).toBe(true);
-      expect(s1.ambiguityNote).toContain('隐杀');
-      expect(s1.ambiguityNote).toContain('赘婿');
-      expect(s1.steps).toHaveLength(1);
-      expect(s1.steps[0].questions).toHaveLength(2);
-      expect(s1.steps[0].questions[0].isDisambiguation).toBe(true);
-      expect(s1.steps[0].questions[0].kind).toBe('single');
-      expect(s1.steps[0].questions[1].kind).toBe('multi');
-      expect(Array.isArray(s1.referenceBundle.items)).toBe(true);
+      const start = await handle.dispatch('POST', '/api/intake/start', { query: '愤怒的香蕉' });
+      expect(start.status).toBe(200);
+      const initial = start.data.session;
+      expect(initial).toMatchObject({ flowMode: 'formal', hasAmbiguity: true });
+      expect(initial.ambiguityNote).toContain('隐杀');
+      expect(initial.ambiguityNote).toContain('赘婿');
+      expect(initial.steps).toHaveLength(1);
+      const [direction, reference, opening] = initial.steps[0].questions;
+      expect(direction).toMatchObject({ kind: 'single', isDisambiguation: true });
+      expect(reference.options.map((option: { label: string }) => option.label)).toEqual(['原创借味', '同人续写']);
 
-      // Step 2: Pick 历史权谋 (赘婿脉) + multi -> Round 2 dynamically branches to 权谋 rank + text
-      const turn1Res = await handle.dispatch('POST', '/api/intake/turn', {
-        sessionId: s1.id,
-        choice: {
-          stepIndex: 1,
-          skipped: false,
-          answers: [
-            {
-              questionId: 'q_1_disamb',
-              kind: 'single',
-              selectedOptionId: 'opt_disamb_zhuixu',
-            },
-            {
-              questionId: 'q_1_focus',
-              kind: 'multi',
-              selectedOptionIds: ['opt_focus_scheme', 'opt_focus_pressure'],
-            },
-          ],
-        },
-      });
-      expect(turn1Res.status).toBe(200);
-      const s2 = turn1Res.data.session;
-      expect(s2.readyToCommit).toBe(false);
-      expect(s2.steps).toHaveLength(2);
-      expect(s2.steps[1].questions[0].kind).toBe('rank');
-      expect(s2.steps[1].questions[1].kind).toBe('text');
-      expect(s2.steps[1].questions[0].prompt).toContain('历史权谋');
-
-      // Step 3: Submit Round 2 rank + text + self-pasted userExcerpt -> model converges!
-      const turn2Res = await handle.dispatch('POST', '/api/intake/turn', {
-        sessionId: s1.id,
+      const advance = await handle.dispatch('POST', '/api/intake/turn', {
+        sessionId: initial.id,
         userExcerpt: '风雪压在瓦檐上，他把账簿合起，没急着掀桌，只把算盘拨回去两颗珠子。',
         choice: {
-          stepIndex: 2,
-          skipped: false,
+          stepIndex: 1,
           answers: [
-            {
-              questionId: 'q_2_rank',
-              kind: 'rank',
-              rankedOptionIds: ['opt_z_wit', 'opt_z_cast', 'opt_z_storm'],
-            },
-            {
-              questionId: 'q_2_text',
-              kind: 'text',
-              textValue: '不要降智反派，主角谋略要有现实代价',
-            },
+            { questionId: direction.id, kind: 'single', selectedOptionId: direction.options[1].id },
+            { questionId: reference.id, kind: 'single', selectedOptionId: reference.options[0].id },
           ],
         },
       });
-      expect(turn2Res.status).toBe(200);
-      const s3 = turn2Res.data.session;
-      expect(s3.readyToCommit).toBe(true);
-      expect(s3.stopReason.length).toBeGreaterThan(4);
-      expect(s3.referenceBundle.items.some((i: any) => i.kind === 'user_excerpt')).toBe(true);
-      expect(s3.referenceSources.some((src: any) => src.sourceType === 'user_supplied')).toBe(true);
+      expect(advance.status).toBe(200);
+      expect(advance.data.session).toMatchObject({ readyToCommit: true, hasAmbiguity: false });
+      expect(advance.data.session.steps).toHaveLength(1);
 
-      // Step 4: Commit -> workspace carries creativeBrief + referenceBundle; reader boundary stays clean
-      const commitRes = await handle.dispatch('POST', '/api/intake/commit', {
-        sessionId: s1.id,
-        choices: s3.selectedChoices,
-        skipAll: false,
+      const commit = await handle.dispatch('POST', '/api/intake/commit', {
+        sessionId: initial.id,
+        skipAll: true,
+        choices: [{
+          stepIndex: 1,
+          answers: [{ questionId: opening.id, kind: 'text', textValue: '不要降智反派，主角谋略要有现实代价' }],
+        }],
       });
-      expect(commitRes.status).toBe(201);
-      expect(commitRes.data.project.title).toBe('临安算局');
-      expect(commitRes.data.project.prelude?.referenceSources?.length).toBeGreaterThanOrEqual(1);
-      // Reader DTO strips workspace cleanly
-      expect(commitRes.data.detail.activeSnapshot.workspace).toBeUndefined();
-
-      // Root workspace contains full creativeBrief & referenceBundle.items
-      const wsRes = await handle.dispatch(
-        'GET',
-        `/api/projects/${commitRes.data.project.id}/workspace`,
+      expect(commit.status).toBe(201);
+      expect(commit.data.project.prelude.referenceSources).toEqual(
+        expect.arrayContaining([expect.objectContaining({ sourceType: 'user_supplied' })]),
       );
-      expect(wsRes.status).toBe(200);
-      const ws = wsRes.data.workspace;
-      expect(typeof ws.creativeBrief).toBe('string');
-      expect(ws.creativeBrief).toContain('不要降智反派，主角谋略要有现实代价');
-      expect(ws.creativeBrief).toContain('可发挥余地与反预期空间');
-      expect(ws.creativeBrief).toContain('优先级排序');
-      expect(ws.referenceBundle.items.some((i: any) => i.kind === 'user_excerpt')).toBe(true);
+      expect(commit.data.detail.activeSnapshot.workspace).toBeUndefined();
+
+      const result = await handle.dispatch('GET', `/api/projects/${commit.data.project.id}/workspace`);
+      expect(result.status).toBe(200);
+      const workspace = result.data.workspace;
+      expect(workspace).toMatchObject({ soulMd: '', creativeBrief: '', codex: [] });
+      const preferences = workspace.readerIntent.confirmedPreferences.join('\n');
+      expect(preferences).toContain('不要降智反派，主角谋略要有现实代价');
+      expect(preferences).toContain('历史权谋');
+      expect(preferences).toContain('原创借味');
+      expect(workspace.referenceBundle.items.some((item: { kind: string }) => item.kind === 'user_excerpt')).toBe(true);
     } finally {
       await handle.close();
     }
@@ -304,7 +256,7 @@ describe('v3 正式开书动态采风端到端测试（多题型 / 合并独立�
                 rankedOptionIds: [session.steps[0].questions[0].options[1].id],
               },
               {
-                questionId: session.steps[0].questions[1].id,
+                questionId: session.steps[0].questions.at(-1).id,
                 kind: 'text',
                 textValue: '开篇风雪肃杀但不要拖沓',
               },
@@ -317,7 +269,7 @@ describe('v3 正式开书动态采风端到端测试（多题型 / 合并独立�
         'GET',
         `/api/projects/${commitRes.data.project.id}/workspace`,
       );
-      expect(wsRes.data.workspace.creativeBrief).toContain('开篇风雪肃杀但不要拖沓');
+      expect(wsRes.data.workspace.readerIntent.confirmedPreferences.join('\n')).toContain('开篇风雪肃杀但不要拖沓');
       expect(wsRes.data.workspace.referenceBundle.items.map((i: any) => i.kind)).toContain(
         'public_domain_excerpt',
       );
@@ -458,7 +410,8 @@ describe('v3 正式开书动态采风端到端测试（多题型 / 合并独立�
         'GET',
         `/api/projects/${commitRes.data.project.id}/workspace`,
       );
-      expect(wsRes.data.workspace.creativeBrief).toContain('【可发挥余地】');
+      expect(wsRes.data.workspace.creativeBrief).toBe('');
+      expect(wsRes.data.workspace.readerIntent.confirmedPreferences.join('\n')).toContain('快节奏破局');
       expect(wsRes.data.workspace.referenceBundle.items[0].kind).toBe('user_excerpt');
     } finally {
       await handle.close();

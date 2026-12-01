@@ -29,10 +29,14 @@ export interface DirectStreamChapterResult {
   activatedCodexIds: string[];
   activatedCodexTitles: string[];
   recentProseMode: RecentProseMode;
-  recentProseWindowChapters: 1 | 2;
+  recentProseWindowChapters: number;
   referenceInjectionTrace?: ReferenceInjectionTrace;
   telemetry: StepTelemetry;
 }
+
+export const STAND_IN_LEAD_NAME = '林砚';
+export const STAND_IN_COMPANION_NAME = '昭离';
+export const STAND_IN_GUEST_NAMES = ['老陈头', '赵掌柜', '沈三爷', '韩七', '周娘子', '陆执事', '陈阿福', '许九'];
 
 function buildStandInStreamChapter(params: {
   project: StoryProject;
@@ -47,8 +51,8 @@ function buildStandInStreamChapter(params: {
   const companion = workspace.codex.find(
     (c) => c.category === 'character' && c.id !== lead?.id,
   );
-  const leadName = lead?.title || '林砚';
-  const compName = companion?.title || '昭离';
+  const leadName = lead?.title || STAND_IN_LEAD_NAME;
+  const compName = companion?.title || STAND_IN_COMPANION_NAME;
 
   const titles = [
     '风起旧街',
@@ -67,8 +71,7 @@ function buildStandInStreamChapter(params: {
     ? `\n\n念头落在这里时，前路忽然泛起一阵意料之外的波澜——${activeWhisper.replace(/\n+/g, ' ')}。`
     : '';
 
-  const npcPool = ['老陈头', '赵掌柜', '沈三爷', '韩七', '周娘子', '陆执事', '陈阿福', '许九'];
-  const guestNpc = npcPool[(nextChapterNumber - 1) % npcPool.length];
+  const guestNpc = STAND_IN_GUEST_NAMES[(nextChapterNumber - 1) % STAND_IN_GUEST_NAMES.length];
 
   const paragraphs = [
     `第${nextChapterNumber}日傍晚，风顺着长街的瓦檐压下来，空气里带着一点潮湿的尘土味。${leadName}收好手头杂物，推开吱呀作响的木门，正好撞见街口提着灯笼走过来的${guestNpc}。`,

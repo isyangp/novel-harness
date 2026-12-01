@@ -99,7 +99,7 @@ export interface BuildReferenceBundleOptions {
   previousBundle?: ReferenceBundle;
   /**
    * 无匹配真实正文选段时，是否允许为明确命中的现代大类题材附带 1 条显式标注的可选原创试音样本。
-   * 默认开启（可通过 NOVEL_HARNESS_ORIGINAL_CALIBRATION=false 或传 false 关闭以做纯真实材料对照）。
+   * 默认关闭。显式传入布尔值优先，否则由环境变量 NOVEL_HARNESS_ORIGINAL_CALIBRATION 控制。
    */
   enableOriginalCalibrationFallback?: boolean;
   /** 可选：调用方显式提供的原创试音样本（将被强制打上非原著标识） */
@@ -1376,10 +1376,7 @@ export function resolveOriginalCalibrationFallbackEnabled(options?: BuildReferen
     return options.enableOriginalCalibrationFallback;
   }
   const envFlag = process.env.NOVEL_HARNESS_ORIGINAL_CALIBRATION?.trim().toLowerCase();
-  if (envFlag === '0' || envFlag === 'false' || envFlag === 'off') {
-    return false;
-  }
-  return true;
+  return envFlag === '1' || envFlag === 'true' || envFlag === 'on';
 }
 
 function resolveLocalCorpusDir(options?: BuildReferenceBundleOptions): string | null {

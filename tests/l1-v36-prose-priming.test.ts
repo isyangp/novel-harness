@@ -266,13 +266,13 @@ describe('Post-intake calibration', () => {
         .toEqual(['verified_public_meta', 'original_calibration', 'original_calibration']);
       expect(committed.workspace.referenceBundle).toEqual(committed.referenceBundle);
       expect(committed.referenceBundle.notes).toContain('保留书目说明');
-      expect(committed.referenceBundle.notes?.join('\n')).toContain('「宿命强拉扯」与题材「东方玄幻」匹配 2 段');
+      expect(committed.referenceBundle.notes?.join('\n')).toContain('「宿命强拉扯」与「东方玄幻」匹配 2 段');
     } finally {
       await kernel.stop();
     }
   });
 
-  it('excludes the committed codex names and aliases when selecting curated material', async () => {
+  it('ignores unsolicited cover-model Codex and selects curated material by cover genre', async () => {
     const kernel = await openKernel();
     try {
       useConfirmedIntake(kernel, undefined, {
@@ -282,8 +282,9 @@ describe('Post-intake calibration', () => {
       const { committed } = await kernel.ctx.empathyIntake.commitIntake({ skipAll: true });
       const ids = curatedItems(committed.referenceBundle.items);
       expect(ids).toHaveLength(2);
-      expect(ids).not.toContain('sharp_tension_destiny');
-      expect(ids).not.toContain('xuanhuan_bond_warmth');
+      expect(ids).toContain('sharp_tension_destiny');
+      expect(ids).toContain('xuanhuan_bond_warmth');
+      expect(committed.workspace.codex).toEqual([]);
     } finally {
       await kernel.stop();
     }
@@ -313,7 +314,6 @@ describe('Post-intake calibration', () => {
       const invoke = useConfirmedIntake(kernel);
       const { committed } = await kernel.ctx.empathyIntake.commitIntake({ skipAll: true });
       expect(curatedItems(committed.referenceBundle.items)).toEqual([]);
-      expect(committed.referenceBundle.notes).toContain('已按配置关闭可选原创试音样本（NOVEL_HARNESS_ORIGINAL_CALIBRATION=0）。');
       expect(invoke.mock.calls.map(([req]) => req.role)).toEqual(['empathy_intake']);
     } finally {
       await kernel.stop();

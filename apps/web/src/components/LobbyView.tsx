@@ -85,7 +85,7 @@ export const LobbyView: React.FC<Props> = ({
     const trimmed = query.trim();
     if (!trimmed || starting) return;
     const trimmedExcerpt = userExcerpt.trim();
-    onStartInspiration(trimmed, trimmedExcerpt || undefined);
+    onStartInspiration(query, trimmedExcerpt || undefined);
   };
 
   const visibleCurated = curatedExpanded

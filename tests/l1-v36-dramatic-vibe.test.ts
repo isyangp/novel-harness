@@ -9,7 +9,6 @@ import { ReaderView } from '../apps/web/src/components/ReaderView.js';
 import { DEFAULT_READER_PREFS } from '../apps/web/src/readerPrefs.js';
 import { evaluateDispatchTriggers } from '../packages/crew/src/harness/adaptiveDispatcher.js';
 
-const OPENING_HEADING = '【开篇戏剧势能与黄金三章预期】';
 const OPENING_GOAL = '让程霜在旧桥当众烧掉唯一的渡河凭据，逼债主开口。';
 const MODEL_HANDOFF = {
   bookTitle: '拿什么过桥',
@@ -72,27 +71,26 @@ async function openKernel() {
 
 afterEach(() => vi.unstubAllEnvs());
 
-describe('V3.6 intake and dramatic opening handoff', () => {
+describe('V3.7 intake and cover handoff', () => {
   it('prioritizes vibe and the first scene, and distinguishes a catalog miss from a real fork', async () => {
     const kernel = await openKernel();
     try {
       const invocations = vi.spyOn(kernel.router, 'invoke');
       const clear = await kernel.ctx.empathyIntake.startIntake('想要《渡船认错人》那样的调皮故事，开场船夫抢错亲，冒牌新娘反过来抢船');
       const startPrompt = invocations.mock.calls[0]?.[0].stablePrefixPrompt;
-      expect(startPrompt).toContain('前两轮');
-      expect(startPrompt).toContain('读感气口');
-      expect(startPrompt).toContain('第一场戏与核心爽点/拉扯点');
-      expect(startPrompt).toContain('实质改变第一章写法');
-      expect(startPrompt).not.toContain('保持克制雅致');
+      expect(startPrompt).toContain('第一轮只用一屏，最多三道');
+      expect(startPrompt).toContain('原创借味还是同人续写');
+      expect(startPrompt).toContain('查不到本身不构成歧义');
+      expect(startPrompt).not.toMatch(/心理咨询师|克制雅致|照厄书/);
       expect(clear.session.hasAmbiguity).toBe(false);
       expect(clear.session.steps[0]?.questions?.map((question) => question.targetDimension))
-        .toEqual(['读感气口', '第一场戏与核心兑现点']);
+        .toEqual(['参考用法', '题材与读感', '开篇与边界']);
 
       const fork = await kernel.ctx.empathyIntake.startIntake('悬疑还是修仙');
       const question = fork.session.steps[0]?.questions?.[0];
       expect(fork.session.hasAmbiguity).toBe(true);
       expect(question?.isDisambiguation).toBe(true);
-      expect(question?.options.map((option) => option.excerpt)).toEqual(['让第一场戏走悬疑方向', '让第一场戏走修仙方向']);
+      expect(question?.options.map((option) => option.excerpt)).toEqual(['悬疑', '修仙']);
     } finally {
       await kernel.stop();
     }
@@ -114,46 +112,39 @@ describe('V3.6 intake and dramatic opening handoff', () => {
       kernel.router.setCustomInvoker(invoke);
       const { project } = await kernel.ctx.storyCrew.commitEmpathyIntake({ queryFallback: '旧桥上的约定' });
       const { workspace } = await kernel.ctx.storyCrew.getBranchWorkspace(project.id);
-      expect(workspace.vibeProfile).toEqual({ ...vibeFor(preset), omitEpigraph });
-      expect(workspace.creativeBrief).toContain(MODEL_HANDOFF.creativeBrief);
-      expect(workspace.creativeBrief).toContain(OPENING_HEADING);
-      expect(workspace.creativeBrief).toContain(OPENING_GOAL);
-      expect(workspace.codex[0]?.detail).toBe('名字写上去，签字的人就会被留下。');
+      expect(workspace.vibeProfile).toEqual({
+        preset, label, titleStyle: vibeFor(preset).titleStyle, omitEpigraph,
+      });
+      expect(workspace).toMatchObject({ creativeBrief: '', soulMd: '', codex: [] });
       expect(project.epigraph).toBe(omitEpigraph ? '' : MODEL_HANDOFF.epigraph);
       expect(project.prelude?.evocativeQuote).toBe(project.epigraph);
       expect(invoke).toHaveBeenCalledTimes(1);
 
       const prompt = invoke.mock.calls[0]?.[0].stablePrefixPrompt;
-      expect(prompt).toContain('只有明确选择文艺留白才走雅致风');
-      expect(prompt).toContain('热血爽文直白凌厉');
-      expect(prompt).toContain('带梗的反差吐槽');
       expect(prompt).toContain('omitEpigraph: true');
-      expect(prompt).toContain(OPENING_HEADING);
-      expect(prompt).not.toMatch(/极克制|含蓄界定|保持克制雅致/);
+      expect(prompt).not.toMatch(/openingHookGoal|soulMd|creativeBrief|initialCodex|黄金三章/);
     } finally {
       await kernel.stop();
     }
   });
 
   it.each([
-    ['规则怪谈', MODEL_HANDOFF.soulMd, MODEL_HANDOFF.creativeBrief, 'noir_suspense'],
-    ['原创长篇', '两个掌权者被绑在一起争权，她们都要夺下最后一次表决。'.repeat(4), MODEL_HANDOFF.creativeBrief, 'sharp_tension'],
-    ['原创长篇', MODEL_HANDOFF.soulMd, '书要写得调皮带梗。进城的第一场就让渡船人用一句吐槽把追来的债主也拽上同一条船。', 'playful_witty'],
-    ['原创长篇', MODEL_HANDOFF.soulMd, '笔触克制，允许该留白的地方留下余地。桥上的老规矩必须真的收一次账，两人每次让步都要付出代价。', 'hot_blooded'],
-  ] as const)('infers a stable profile from older model output (%#)', async (worldStage, soulMd, creativeBrief, preset) => {
+    ['旧桥上的约定', '规则怪谈', 'noir_suspense'],
+    ['命定的双强争权', '原创长篇', 'sharp_tension'],
+    ['一本能吐槽的轻松故事', '原创长篇', 'playful_witty'],
+    ['旧桥上的约定', '原创长篇', 'hot_blooded'],
+  ] as const)('infers a cover profile from the seed or genre (%#)', async (queryFallback, worldStage, preset) => {
     const kernel = await openKernel();
     try {
       kernel.router.applyGlobalProvider('agent_bridge', 'v36-older-mock');
-      kernel.router.setCustomInvoker(async () => ({
-        text: JSON.stringify({ ...MODEL_HANDOFF, worldStage, soulMd, creativeBrief }),
-      }));
-      const commit = () => kernel.ctx.empathyIntake.commitIntake({ queryFallback: '旧桥上的约定' });
+      kernel.router.setCustomInvoker(async () => ({ text: JSON.stringify({ ...MODEL_HANDOFF, worldStage }) }));
+      const commit = () => kernel.ctx.empathyIntake.commitIntake({ queryFallback });
       const first = (await commit()).committed;
       expect(first.workspace.vibeProfile).toMatchObject({ preset, label: vibeFor(preset).label });
-      expect(first.workspace.vibeProfile?.openingHookGoal).toBeTruthy();
+      expect(first.workspace.vibeProfile.openingHookGoal).toBeUndefined();
       expect((await commit()).committed.workspace.vibeProfile).toEqual(first.workspace.vibeProfile);
       expect(first.epigraph).toBe(MODEL_HANDOFF.epigraph);
-      expect(first.creativeBrief).toContain(OPENING_HEADING);
+      expect(first.creativeBrief).toBe('');
     } finally {
       await kernel.stop();
     }
@@ -165,16 +156,19 @@ describe('V3.6 intake and dramatic opening handoff', () => {
       const { session } = await kernel.ctx.empathyIntake.startIntake('渡船人把讨债人认成新郎');
       const choice = {
         stepIndex: 1,
-        optionId: 'opt_vibe_playful_witty',
-        answers: [{ questionId: 'q_1_opening', kind: 'text' as const, textValue: OPENING_GOAL }],
+        answers: [
+          { questionId: 'q_1_vibe', kind: 'single' as const, selectedOptionId: 'opt_vibe_playful_witty' },
+          { questionId: 'q_1_opening', kind: 'text' as const, textValue: OPENING_GOAL },
+        ],
       };
       const { detail, project } = await kernel.ctx.storyCrew.commitEmpathyIntake({ sessionId: session.id, choices: [choice] });
       const { workspace } = await kernel.ctx.storyCrew.getBranchWorkspace(project.id);
       expect(workspace.vibeProfile).toMatchObject({
-        preset: 'playful_witty', omitEpigraph: true, openingHookGoal: OPENING_GOAL,
+        preset: 'playful_witty', omitEpigraph: true,
       });
-      expect(workspace.creativeBrief).toContain(OPENING_HEADING);
-      expect(workspace.codex).toHaveLength(2);
+      expect(workspace.creativeBrief).toBe('');
+      expect(workspace.codex).toEqual([]);
+      expect(workspace.readerIntent?.confirmedPreferences.join('\n')).toContain(OPENING_GOAL);
       expect(project.epigraph).toBe('');
       expect(session.prelude?.epigraph).toBe('');
 
@@ -202,8 +196,8 @@ describe('V3.6 intake and dramatic opening handoff', () => {
   });
 });
 
-describe('V3.6 writer and dispatcher', () => {
-  it.each(PRESETS)('preserves the prefix and tailors only the early chapter nudges for %s', async (preset, label) => {
+describe('Legacy prefix and V3.7 dispatcher', () => {
+  it.each(PRESETS)('preserves the legacy %s prefix without adding opening rules', async (preset, label) => {
     const kernel = await openKernel();
     try {
       const contexts = [1, 2, 3, 4].map((nextChapterNumber) =>
@@ -215,30 +209,21 @@ describe('V3.6 writer and dispatcher', () => {
         }));
       expect(new Set(contexts.map(({ stablePrefixPrompt }) => stablePrefixPrompt)).size).toBe(1);
       expect(contexts[0]?.stablePrefixPrompt).toContain(label);
-      const [one, two, three, four] = contexts.map(({ dynamicUserPrompt }) => dynamicUserPrompt);
-      expect(one).toContain(OPENING_GOAL);
-      if (preset === 'literary_restraint' || preset === 'warm_slice') {
-        expect(one).toContain('生活触感');
-        expect(one).toContain('情绪暗流');
-      } else {
-        expect(one).toContain('开头几百字直接进戏');
-        expect(one).toContain('下一章的钩子');
+      const prompts = contexts.map(({ dynamicUserPrompt }) => dynamicUserPrompt);
+      expect(contexts[0]?.stablePrefixPrompt).toContain(MODEL_HANDOFF.soulMd);
+      expect(contexts[0]?.stablePrefixPrompt).toContain(MODEL_HANDOFF.creativeBrief);
+      for (const prompt of prompts) {
+        expect(prompt).not.toMatch(/黄金三章|开场目标|章末兑现/);
+        expect(prompt).not.toContain(OPENING_GOAL);
       }
-      for (const prompt of [two, three]) {
-        if (preset === 'literary_restraint') {
-          expect(prompt).not.toContain('黄金三章');
-        } else {
-          expect(prompt).toContain('核心设定与人物碰撞');
-          expect(prompt).toContain('第三章末兑现');
-        }
-      }
+      const four = prompts.at(-1);
       expect(four?.split('\n\n').at(-1)).toBe('现在请顺着上文自然续写第 4 章完整正文（以 \u0060# 第4章 标题\u0060 开头）：');
     } finally {
       await kernel.stop();
     }
   });
 
-  it('whispers two lines without an LLM call and skips literary or consequential chapters', async () => {
+  it('skips flat opening chapters without calling the dispatcher model', async () => {
     const kernel = await openKernel();
     try {
       const invoke = vi.spyOn(kernel.router, 'invoke');
@@ -255,12 +240,11 @@ describe('V3.6 writer and dispatcher', () => {
         [workspaceFor('playful_witty', ['主角搬进了客栈。', ...stalled]), 3],
         [workspaceFor(undefined, stalled), 2],
       ] as const) {
-        expect(evaluate(workspace)).toEqual({ shouldTrigger: true, reasons: ['early_stall'] });
+        expect(evaluate(workspace)).toEqual({ shouldTrigger: false, reasons: [] });
         const result = await dispatch(workspace, chapterNumber);
-        expect(result.triggered).toBe(true);
+        expect(result.triggered).toBe(false);
         expect(result.telemetrySteps).toEqual([]);
-        expect(result.workspace.autoWhisperMd?.split('\n')).toHaveLength(2);
-        expect(result.workspace.whisperMd).toContain('下一章');
+        expect(result.workspace.whisperMd).toBe('');
       }
 
       for (const [workspace, chapterNumber] of [

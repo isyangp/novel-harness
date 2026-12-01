@@ -1,13 +1,19 @@
-# StoryCrew 私享剧场 v3.6 项目交接
+# StoryCrew 私享剧场 v3.7 项目交接
 
-截至 2026 年 12 月 1 日。当前本地分支 `feat/v3.0-minimal-harness` 在远端 `4ce6a4c` 之上新增五笔本地提交（未推送 GitHub，待下个版本统一发布）：
+截至 2026 年 12 月 2 日。当前本地分支 `feat/v3.0-minimal-harness` 在远端 `4ce6a4c` 之上持续演进（本地提交未推送 GitHub，待统一发布）：
 - `faf4dc7`：V3.5 稳态与并发修复（模型切换与预拍指纹失效、活跃模型默认路由同步、手记字段级 `baseRevision` 乐观锁与防撕裂校正记录、归档恢复接口与 UI、自动耳语归档、紧预算回归拆测）。
-- `f2ebeda`：V3.5 科学写作流升级（隐私门禁下的多词书目拆解与 Wikipedia `zh-cn` / Wikidata / OpenLibrary / 官方元数据页并发检索缓存、按现代模型自适应 32K 预算窗口、换卷 3 章软冷却与记账/压缩两阶段失败隔离，以及翻页与删书二次确认等体验打磨）。
+- `f2ebeda`：V3.5 科学写作流升级（隐私门禁下的多词书目拆解与多源并发检索缓存、按现代模型自适应预算窗口、换卷 3 章软冷却与记账/压缩两阶段失败隔离）。
 - `682f67a`：V3.5 文档同步。
-- `c7938a0`：V3.6 Milestone A 读感气口与开篇戏剧势能升级（新增六类 `ReadingVibePreset` 与 `StoryVibeProfile`，移除全题材硬编码「雅致 / 极克制 / 留白」过滤；书名、扉页引语与可留空 `omitEpigraph` 随读感适配；`soulMd` / `creativeBrief` 升级为【开篇戏剧势能与黄金三章预期】；`ContextAssembler` 保持跨章前缀字节完全一致并在动态尾段加入第 1–3 章读感推进提示；`AdaptiveDispatcher` 新增第 2–3 章零模型调用的 `early_stall` 早停滞纠偏）。
-- `d1c5e8a`：V3.6 Milestone B 混杂输入检索、精选写法试音库与实发追踪升级（区分本地主题短语与书名，修复如 `我被创造的使命和意义 逆天邪神 夏倾月 命运之器` 漏检且零私密泄露，保留 `我欲封天 耳根` 等「我」开头真书名并保持 5 词私密描述本地隔离；新增 `craftExemplars.ts` 8 段高质原创写法动作试音样本，采风定调后 0ms 按读感与题材匹配，真实原文优先、`NOVEL_HARNESS_ORIGINAL_CALIBRATION=0` 严格关闭、`NOVEL_HARNESS_DYNAMIC_CALIBRATION=1` 可选 45s 动态生成并全量记录诊断；新增 `ReferenceInjectionTrace` 全链路实发追踪、离线替身诚实标记 `standin_bypassed`、作者手记透视面板以及 Reader Mode / 非活跃分支 SSE 物理剥离）。
+- `c7938a0` / `d1c5e8a`：V3.6 读感气口、混杂输入检索与实发追踪基线。
+- `c3d0da2`：V3.7 本地订阅 Agent 运行时接入（Codex CLI / App Server、Antigravity CLI / SDK Sidecar、`dsh_sdk` 与角色混搭路由）。
+- **本轮 V3.7 架构减法与长文升级（当前提交）**：基于 Bitter Lesson（模型越强、框架越强）与跨模型受控对照实验，彻底移除失真中间层和提示词保姆规则，聚焦「裸写开篇 + 扉页主动预流 + 甜蜜点自适应长文管理 + 本地运行时超时修复」：
+  1. **零中间层直白采风与读者专属扉页**：采风改为跨模型统一的一屏直白提问（创作方向 原创/同人、题材读感路子、可选开场与雷点，无任何按模型名 `if` 特判）；`commitIntake` 仅做轻量封面 JSON（书名/引语/题材标签），不再预编 `soulMd` / 黄金三章 `creativeBrief` / `initialCodex`；合成 `craftExemplars` 默认关闭（仅显式 `NOVEL_HARNESS_ORIGINAL_CALIBRATION=1` 或 programmatic opt-in 启用，真实原文选段不受影响）；移除 `contextAssembler` 硬编码 `openingNudge` 与 `adaptiveDispatcher` 正则 `early_stall` 补丁；主笔直接阅读 `workspace.readerIntent`（原始灵感与用户原话偏好），第 1 章落盘后由 `AsyncScribe` 从真实正文自动提炼涌现式 `01_soul.md`（`soulEmergentFromProse: true`，后续章节与人工修订绝不覆盖）；兼容 v1/v2/v3.0–v3.6 既有 SQLite 老书。
+  2. **扉页主动预流第 1 章（Active Cover Pre-Stream）**：`lookAheadEnabled` 开启时，`commitEmpathyIntake` 落书返回扉页的同时立即在内存预流第 1 章；点击「翻开第一章」瞬间吐出已缓冲正文并无缝接管剩余实时流式片段（单次主笔调用、零重复扣费），完成后释放 chunk 缓冲，未认领预流受上限（8 条）与 15 分钟 TTL 保护；改手记/切模型/删书/停服均立即作废并中止后台任务；Reader Mode 扉页保持零技术标识纯净体验。
+  3. **甜蜜点自适应长文管理**：已知现代长上下文模型默认规划预算由 32K 提升至 **64K（65536）**（`local/*` 未知小模型仍严格保持保守 16K 兜底），近章完整原文窗由硬编码 2 章扩至最多 **8 章**（`SAFETY_SUMMARY_CAP = 16`、`SAFETY_KEEP_RECENT = 8`）；`03_timeline.md` 对已在全文窗内的自动摘要完全去重，同时保留 `manuallyEdited` 作者修订（标注 `[作者修订]`）并对注入的里程碑总长做预算封顶（防长卷归档挤爆近章原文）；`02_codex` 新增 Tier-2.5 远期未结 `thread_anchor` 保留槽且自动归档不再静默冻结未结伏笔；模型判定真正换卷仍收窄至 1 章过渡且遵守 `narrowProseWindow: false`。
+  4. **本地运行时超时修复**：`packages/kernel/src/localRuntimes.ts` 为 `high`/`xhigh` 推理档位与 `-high`/`-xhigh` 模型自动放宽默认首字超时至 240s（请求超时 300s）；修复 `runAntigravityCli` 非流式调用收到 `step_update` 进度时不续期超时且误报「流式空闲超时」的 Bug，并补充独立总时长天花板。
+  5. **实测顺手修复**：`formatChoicesForPrompt` 在调用方省略 `answer.kind` 时自动按题型/字段推断，防止已选采风项静默丢失；采风默认读感选项补充简洁说明且 UI 去重相同 `label`/`excerpt`。
 
-最新本地全量构建、`apps/web` 类型检查与全量回归 **18/18 文件、180/180 用例全绿**。已完成外网在线 Prompt 与消歧实测（验证《逆天邪神》混杂输入命中 Wikidata 且第 1 章实际注入 2 段 1,452 字写法试音、《隐杀 愤怒的香蕉》配对 2 段现代都市试音 1,487 字、《我欲封天 耳根》命中作者页并配对玄幻试音 1,400 字、5 词私密描述零外发及 Reader 物理隔离）。下一步重点是在真实云端大模型上实开新书，体验 V3.6 读感气口与写法试音的实际阅读体感。
+最新本地全量构建、`apps/web` `tsc --noEmit` 与全量宿主回归 **20/20 文件、213/213 用例全绿**；通过独立 Codex 代码评审并修补全部 7 项 P1/P2/P3 发现；已在隔离端口实机完成 **Codex（`gpt-6.2-sol`）6 章 17,672 字全流程验收**（扉页等待 12s 后首章 **TTFT = 4ms** 瞬间承接 202 字缓存、单次主笔调用、0 AI 套话、首章自动涌现 189 字 `01_soul.md` 与 23 条词条 / 11 条已核原话、8 章窗口稳定且 6 章单章耗时平稳约 65s）及 **L3 浏览器全链路 UI 验收**（0 控制台报错、0 网络失败）。
 
 ## 产品目标和本轮计划
 

@@ -168,24 +168,40 @@ function resolveEffort(
   return req.role === 'prose_renderer' ? 'medium' : 'low';
 }
 
-function resolveTimeoutConfig(
+function positiveTimeout(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+export function resolveLocalRuntimeTimeouts(
   req: ModelInvocationRequest,
+  provider: ProviderEndpointConfig,
+  model: string,
   isStream: boolean,
   options?: ProviderRuntimeOptions,
-): { firstTokenTimeoutMs: number; idleTimeoutMs: number; requestTimeoutMs: number } {
-  const isHealthcheck = req.pluginId === 'kernel.healthcheck';
-  if (isHealthcheck) {
-    const cap = Math.min(options?.requestTimeoutMs ?? HEALTHCHECK_TIMEOUT_MS, HEALTHCHECK_TIMEOUT_MS);
-    return { firstTokenTimeoutMs: cap, idleTimeoutMs: cap, requestTimeoutMs: cap };
+): { firstTokenTimeoutMs: number; idleTimeoutMs: number; requestTimeoutMs: number; overallTimeoutMs: number } {
+  const explicitTimeoutMs = positiveTimeout(req.timeoutMs);
+  const runtimeTimeoutMs = explicitTimeoutMs ?? positiveTimeout(options?.requestTimeoutMs) ??
+    positiveTimeout(provider.timeoutMs) ?? positiveTimeout(Number(process.env.NOVEL_HARNESS_LOCAL_TIMEOUT_MS));
+  if (req.pluginId === 'kernel.healthcheck') {
+    const cap = Math.min(runtimeTimeoutMs ?? HEALTHCHECK_TIMEOUT_MS, HEALTHCHECK_TIMEOUT_MS);
+    return { firstTokenTimeoutMs: cap, idleTimeoutMs: cap, requestTimeoutMs: cap, overallTimeoutMs: cap };
   }
-  const requestTimeoutMs = options?.requestTimeoutMs ?? DEFAULT_LOCAL_REQUEST_TIMEOUT_MS;
+
+  const highEffort = provider.reasoningEffort === 'high' || provider.reasoningEffort === 'xhigh' ||
+    /(?:^|[-_])(?:high|xhigh)$/i.test(model.trim());
+  const requestTimeoutMs = runtimeTimeoutMs ?? (highEffort ? 300_000 : DEFAULT_LOCAL_REQUEST_TIMEOUT_MS);
   const firstTokenTimeoutMs = isStream
-    ? options?.streamFirstTokenTimeoutMs ?? DEFAULT_LOCAL_STREAM_FIRST_TOKEN_TIMEOUT_MS
+    ? explicitTimeoutMs ?? options?.streamFirstTokenTimeoutMs ??
+      positiveTimeout(Number(process.env.NOVEL_HARNESS_LOCAL_FIRST_TOKEN_TIMEOUT_MS)) ??
+      runtimeTimeoutMs ?? (highEffort ? 240_000 : DEFAULT_LOCAL_STREAM_FIRST_TOKEN_TIMEOUT_MS)
     : requestTimeoutMs;
   const idleTimeoutMs = isStream
     ? options?.streamIdleTimeoutMs ?? DEFAULT_LOCAL_STREAM_IDLE_TIMEOUT_MS
     : requestTimeoutMs;
-  return { firstTokenTimeoutMs, idleTimeoutMs, requestTimeoutMs };
+  const overallTimeoutMs = explicitTimeoutMs ?? (runtimeTimeoutMs
+    ? 2 * Math.max(requestTimeoutMs, firstTokenTimeoutMs)
+    : Math.max(requestTimeoutMs * 2, firstTokenTimeoutMs, 300_000));
+  return { firstTokenTimeoutMs, idleTimeoutMs, requestTimeoutMs, overallTimeoutMs };
 }
 
 function trimStderrTail(stderr: string): string {
@@ -481,7 +497,7 @@ async function runCodexAppServer(params: {
   const modelArg = normalizeLocalModelParam(model, ['default', 'codex-default', 'auto']);
   const effort = resolveEffort(provider, req);
   const guardedSystemPrompt = buildLocalAgentSystemGuard(req.stablePrefixPrompt, req.jsonMode);
-  const timeouts = resolveTimeoutConfig(req, isStream, options);
+  const timeouts = resolveLocalRuntimeTimeouts(req, provider, model, isStream, options);
 
   const child = spawn(binaryPath, ['app-server', '--stdio'], {
     cwd: sandboxDir,
@@ -881,7 +897,7 @@ async function runCodexExecCli(params: {
   const effort = resolveEffort(provider, req);
   const guardedSystemPrompt = buildLocalAgentSystemGuard(req.stablePrefixPrompt, req.jsonMode);
   const combinedPrompt = `${guardedSystemPrompt}\n\n---\n\n${req.dynamicUserPrompt}`;
-  const timeouts = resolveTimeoutConfig(req, isStream, options);
+  const timeouts = resolveLocalRuntimeTimeouts(req, provider, model, isStream, options);
 
   const args = [
     'exec',
@@ -1405,13 +1421,13 @@ async function runAntigravityCli(params: {
   const sandboxDir = ensureIsolatedSandboxDir();
   const modelArg = normalizeLocalModelParam(model, ['default', 'antigravity-default', 'auto']);
   const modelPinsEffort = Boolean(
-    modelArg && /(?:^|-)(?:low|medium|high|xhigh|max)$/i.test(modelArg),
+    modelArg && /(?:^|[-_])(?:low|medium|high|xhigh|max)$/i.test(modelArg),
   );
   const rawEffort = req.pluginId === 'kernel.healthcheck' ? 'low' : provider.reasoningEffort;
   const effort = modelPinsEffort ? undefined : rawEffort;
   const guardedSystemPrompt = buildLocalAgentSystemGuard(req.stablePrefixPrompt, req.jsonMode);
   const combinedPrompt = `${guardedSystemPrompt}\n\n---\n\n${req.dynamicUserPrompt}`;
-  const timeouts = resolveTimeoutConfig(req, isStream, options);
+  const timeouts = resolveLocalRuntimeTimeouts(req, provider, model, isStream, options);
 
   // SECURITY: Never pass --dangerously-skip-permissions or write-approving --mode flags!
   // Also override session-only settings to strict/default mode so user's global auto settings cannot auto-run tools.
@@ -1443,7 +1459,6 @@ async function runAntigravityCli(params: {
   let resultError: string | undefined;
   let resultStatus: string | undefined;
   let hasEmittedToken = false;
-  let timedOut = false;
 
   const parsed = await new Promise<{
     text: string;
@@ -1452,9 +1467,11 @@ async function runAntigravityCli(params: {
   }>((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let overallTimer: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      clearTimeout(overallTimer);
       req.signal?.removeEventListener('abort', onAbort);
     };
 
@@ -1468,9 +1485,10 @@ async function runAntigravityCli(params: {
     const armTimer = (ms: number) => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
-        timedOut = true;
-        const msg = hasEmittedToken
-          ? `Antigravity CLI 流式空闲超时（>${ms}ms）`
+        const msg = isStream
+          ? hasEmittedToken
+            ? `Antigravity CLI 流式空闲超时（>${ms}ms）`
+            : `Antigravity CLI 流式首字超时（>${ms}ms）`
           : `Antigravity CLI 响应超时（>${ms}ms）`;
         fail(new ProviderRequestError({ category: 'timeout', retryable: false, message: msg }));
       }, ms);
@@ -1488,7 +1506,15 @@ async function runAntigravityCli(params: {
     };
 
     req.signal?.addEventListener('abort', onAbort, { once: true });
-    armTimer(isStream ? timeouts.firstTokenTimeoutMs : timeouts.requestTimeoutMs);
+    armTimer(timeouts.firstTokenTimeoutMs);
+    overallTimer = setTimeout(() => {
+      fail(new ProviderRequestError({
+        category: 'timeout',
+        retryable: false,
+        message: `Antigravity CLI 总超时（>${timeouts.overallTimeoutMs}ms）`,
+      }));
+    }, timeouts.overallTimeoutMs);
+    overallTimer.unref();
 
     const processLine = (line: string) => {
       const trimmed = line.trim();
@@ -1517,16 +1543,16 @@ async function runAntigravityCli(params: {
           frame.step_update && typeof frame.step_update === 'object'
             ? (frame.step_update as Record<string, unknown>)
             : undefined;
-        if (update?.step_type === 'agent_response' && typeof update.text_delta === 'string') {
-          const delta = update.text_delta;
-          if (delta) {
-            streamedText += delta;
-            hasEmittedToken = true;
-            if (isStream) {
-              callbacks?.onToken?.(delta);
-              armTimer(timeouts.idleTimeoutMs);
-            }
-          }
+        const delta = update?.step_type === 'agent_response' && typeof update.text_delta === 'string'
+          ? update.text_delta
+          : '';
+        if (delta) {
+          streamedText += delta;
+          hasEmittedToken = true;
+          if (isStream) callbacks?.onToken?.(delta);
+        }
+        if (!settled && update && Object.values(update).some((value) => value != null && value !== '')) {
+          armTimer(hasEmittedToken ? timeouts.idleTimeoutMs : timeouts.firstTokenTimeoutMs);
         }
         return;
       }
@@ -1598,7 +1624,7 @@ async function runAntigravityCli(params: {
         processLine(stdoutBuffer);
         stdoutBuffer = '';
       }
-      if (settled || timedOut) return;
+      if (settled) return;
       settled = true;
       cleanup();
 
@@ -1674,7 +1700,7 @@ async function runAntigravitySdkSidecar(params: {
   const modelArg = normalizeLocalModelParam(model, ['default', 'antigravity-default', 'auto']);
   const effort = req.pluginId === 'kernel.healthcheck' ? 'low' : provider.reasoningEffort;
   const guardedSystemPrompt = buildLocalAgentSystemGuard(req.stablePrefixPrompt, req.jsonMode);
-  const timeouts = resolveTimeoutConfig(req, isStream, options);
+  const timeouts = resolveLocalRuntimeTimeouts(req, provider, model, isStream, options);
 
   const child = spawn(pythonPath, [sidecarPath], {
     cwd: sandboxDir,
@@ -2202,7 +2228,7 @@ async function runDshSdkInternal(params: {
   const sandboxDir = ensureIsolatedSandboxDir();
   const profile = provider.dshProfile?.trim() || 'sdk-minimal';
   const modelArg = normalizeLocalModelParam(model, ['default', 'dsh-sdk-minimal']);
-  const timeouts = resolveTimeoutConfig(req, isStream, options);
+  const timeouts = resolveLocalRuntimeTimeouts(req, provider, model, isStream, options);
 
   const harness = new DeepSeekHarness({
     cwd: sandboxDir,

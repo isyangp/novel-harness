@@ -46,7 +46,11 @@ const CATEGORY_LABEL: Record<CodexEntry['category'], string> = {
 const LEGACY_RECENT_TAIL_CHARS = 1800;
 const CODEX_SCAN_TAIL_CHARS = 1600;
 const DEFAULT_CODEX_BUDGET_CHARS = 2800;
-const MAX_RECENT_FULL_CHAPTERS = 2;
+const MAX_TIMELINE_MEMORY_CHARS = 6000;
+const LOCAL_DEFAULT_MODEL_ALIASES = new Set([
+  '', 'default', 'auto', 'codex-default', 'antigravity-default', 'dsh-sdk-minimal',
+]);
+export const MAX_RECENT_FULL_CHAPTERS = 8;
 const WRITER_RESERVED_OUTPUT_TOKENS = 4400;
 // Conservative planning estimate for unknown provider capacity (NOT a probed/vendor capacity).
 const CONSERVATIVE_UNKNOWN_WINDOW_TOKENS = 16384;
@@ -151,15 +155,16 @@ function computeInputCharBudget(windowTokens: number): number {
 
 function formatRecentChapterBlock(ch: RecentChapterInput): string {
   const title = ch.title.trim() || `第${ch.chapterNumber}章`;
-  return `<<< 第${ch.chapterNumber}章原文开始 | ${title} >>>\n${ch.content.trim()}\n<<< 第${ch.chapterNumber}章原文结束 >>>`;
+  return `<<< 第${ch.chapterNumber}章原文开始 | ${title} >>>\n${ch.content}\n<<< 第${ch.chapterNumber}章原文结束 >>>`;
 }
 
-/**
- * Normal continuation reads up to 2 full recent chapters; after a model-judged volume transition,
- * the immediately following chapter narrows to 1 chapter so the writer shifts cleanly into the new volume.
- */
-export function getTargetRecentProseWindow(workspace: StoryWorkspaceSnapshot): 1 | 2 {
-  return workspace.recentProseWindowChapters === 1 ? 1 : 2;
+/** The first chapter after a volume transition uses a single bridge chapter. */
+export function getTargetRecentProseWindow(workspace?: StoryWorkspaceSnapshot): number {
+  const savedWindow = workspace?.recentProseWindowChapters;
+  if (savedWindow === 1) return 1;
+  return savedWindow && savedWindow > 1
+    ? Math.min(savedWindow, MAX_RECENT_FULL_CHAPTERS)
+    : MAX_RECENT_FULL_CHAPTERS;
 }
 
 function getWriterContextBudgetOverride(): number | undefined {
@@ -176,28 +181,15 @@ export function resolveWriterContextBudgetTokens(
   const override = getWriterContextBudgetOverride();
   if (override !== undefined) return override;
   const name = modelName?.trim().toLowerCase() ?? '';
-  const model = name.split('/').at(-1) ?? '';
   if (/^(?:local|standin)(?:[/:.-]|$)/.test(name)) return CONSERVATIVE_UNKNOWN_WINDOW_TOKENS;
-  if (
-    providerType === 'antigravity_local' ||
-    providerType === 'codex_cli' ||
-    providerType === 'dsh_sdk'
-  ) {
-    return 32768;
-  }
-  return /^(?:deepseek|gpt-4o|gpt-4\.1|gpt-[56]|o[134]|gemini(?:-(?:1\.5|[234]|pro|flash|exp))?|antigravity|agy|codex|claude-(?:(?:haiku|opus|sonnet)-)?[3-9])(?:[.:-]|$)|^qwen(?:[\d.:-]|$)|^(?:pro|flash(?:[_-]lite)?)$/.test(model)
-    ? 32768
-    : CONSERVATIVE_UNKNOWN_WINDOW_TOKENS;
-}
-
-function recentVolumeMilestones(value: string): string {
-  const text = value.trim();
-  const maxChars = 4000;
-  if (text.length <= maxChars) return text;
-  const start = text.length - maxChars;
-  if (text[start - 1] === '\n') return text.slice(start);
-  const nextLine = text.indexOf('\n', start);
-  return text.slice(nextLine === -1 ? start : nextLine + 1);
+  const localRuntime = providerType === 'antigravity_local' ||
+    providerType === 'codex_cli' || providerType === 'dsh_sdk';
+  if (localRuntime && LOCAL_DEFAULT_MODEL_ALIASES.has(name)) return 65536;
+  // Antigravity also accepts these bare Gemini model aliases.
+  if (providerType === 'antigravity_local' && /^(?:pro|flash(?:[_-]lite)?)$/.test(name)) return 65536;
+  const model = name.split('/').at(-1) ?? '';
+  const longContextModel = /^(?:deepseek|qwen|kimi|moonshot|glm)(?:[.:-]|\d|$)|^(?:gpt-[56]|gpt-4o|gpt-4\.1|o[134]|gemini|claude)(?:[.:-]|$)/;
+  return longContextModel.test(model) ? 65536 : CONSERVATIVE_UNKNOWN_WINDOW_TOKENS;
 }
 
 function formatLegacyTail(chapters: RecentChapterInput[]): string {
@@ -210,55 +202,82 @@ function formatLegacyTail(chapters: RecentChapterInput[]): string {
 }
 
 function buildBudgetedRecentProse(
-  recentChapters: RecentChapterInput[],
-  proseCharBudget: number,
-  targetWindowChapters: 1 | 2,
-): { heading: string; content: string } {
-  const effectiveWindow = targetWindowChapters === 1 ? 1 : MAX_RECENT_FULL_CHAPTERS;
-  const fullHeading =
-    effectiveWindow === 1 ? VOLUME_SHIFT_PROSE_HEADING : RECENT_FULL_PROSE_HEADING;
-  const candidates = recentChapters
-    .filter((ch) => ch.content.trim().length > 0)
-    .slice(-effectiveWindow);
-  if (candidates.length === 0) {
-    return { heading: fullHeading, content: '' };
+  candidates: RecentChapterInput[],
+  fullHeading: string,
+  getBudget: (includedChapterNumbers: number[], heading: string) => number,
+): { heading: string; content: string; includedChapterNumbers: number[] } {
+  const blocks = candidates.map(formatRecentChapterBlock);
+  // Try the longest suffix first. Its cost includes only memory outside that suffix.
+  for (let start = 0; start < candidates.length; start++) {
+    const includedChapterNumbers = candidates.slice(start).map((ch) => ch.chapterNumber);
+    const content = blocks.slice(start).join('\n\n');
+    if (content.length <= getBudget(includedChapterNumbers, fullHeading)) {
+      return { heading: fullHeading, content, includedChapterNumbers };
+    }
   }
 
-  const remaining = [...candidates];
-  while (remaining.length > 0) {
-    const joined = remaining
-      .map((ch) => {
-        const title = ch.title.trim() || `第${ch.chapterNumber}章`;
-        return `<<< 第${ch.chapterNumber}章原文开始 | ${title} >>>\n${ch.content.trim()}\n<<< 第${ch.chapterNumber}章原文结束 >>>`;
-      })
-      .join('\n\n');
+  const latest = candidates.at(-1);
+  if (!latest) return { heading: fullHeading, content: '', includedChapterNumbers: [] };
 
-    if (joined.length <= proseCharBudget) {
-      return { heading: fullHeading, content: joined };
-    }
+  const title = latest.title.trim() || `第${latest.chapterNumber}章`;
+  const header = `<<< 第${latest.chapterNumber}章末尾节选开始（因上下文预算降级，已省去前文） | ${title} >>>\n...`;
+  const footer = `\n<<< 第${latest.chapterNumber}章末尾节选结束 >>>`;
+  const bodyBudget = getBudget([], DEGRADED_TAIL_PROSE_HEADING) - header.length - footer.length;
+  return {
+    heading: DEGRADED_TAIL_PROSE_HEADING,
+    content: bodyBudget > 0 ? `${header}${latest.content.trim().slice(-bodyBudget)}${footer}` : '',
+    includedChapterNumbers: [],
+  };
+}
 
-    if (remaining.length > 1) {
-      // Yield earliest chapter first; preserve latest chapter & output allowance.
-      remaining.shift();
-      continue;
-    }
-
-    // Even the single latest chapter exceeds remaining budget -> keep bounded tail for continuity.
-    const latest = remaining[0];
-    const title = latest.title.trim() || `第${latest.chapterNumber}章`;
-    const header = `<<< 第${latest.chapterNumber}章末尾节选开始（因上下文预算降级，已省去前文） | ${title} >>>\n...`;
-    const footer = `\n<<< 第${latest.chapterNumber}章末尾节选结束 >>>`;
-    const bodyBudget = Math.max(0, proseCharBudget - header.length - footer.length);
-    if (bodyBudget <= 0) {
-      return { heading: DEGRADED_TAIL_PROSE_HEADING, content: '' };
-    }
-    return {
-      heading: DEGRADED_TAIL_PROSE_HEADING,
-      content: `${header}${latest.content.trim().slice(-bodyBudget)}${footer}`,
-    };
+function buildTimelineMemory(
+  workspace: StoryWorkspaceSnapshot,
+  includedChapterNumbers: number[],
+  maxChars: number,
+): string {
+  const fullProse = new Set(includedChapterNumbers);
+  const summaryHeading = '【近期章节脉络】';
+  const milestoneHeading = '【前卷里程碑】';
+  const candidates = workspace.recentSummaries
+    .filter((summary) => !fullProse.has(summary.chapterNumber) || summary.manuallyEdited)
+    .sort((a, b) => Number(Boolean(b.manuallyEdited)) - Number(Boolean(a.manuallyEdited)) ||
+      b.chapterNumber - a.chapterNumber);
+  const selected: Array<{ chapterNumber: number; text: string }> = [];
+  let summaryChars = summaryHeading.length;
+  for (const summary of candidates) {
+    const available = maxChars - summaryChars - 1;
+    if (available <= 0) break;
+    const quotes = summary.keyQuotes?.filter((quote) => !quote.excludedFromPrompt)
+      .map((quote) => `[第${quote.chapterNumber}章]「${quote.quote}」`);
+    const quotesText = quotes?.length ? `（关键原话：${quotes.join('；')}）` : '';
+    const authorTag = summary.manuallyEdited ? '[作者修订] ' : '';
+    const line = `- ${authorTag}第${summary.chapterNumber}章《${summary.title}》：${summary.summary}`;
+    if (line.length > available && selected.length > 0) continue;
+    const text = line.length > available
+      ? `${line.slice(0, available - 1)}…`
+      : line.length + quotesText.length <= available ? line + quotesText : line;
+    selected.push({ chapterNumber: summary.chapterNumber, text });
+    summaryChars += text.length + 1;
   }
 
-  return { heading: fullHeading, content: '' };
+  const summaryBlock = selected.length
+    ? [summaryHeading, ...selected.sort((a, b) => a.chapterNumber - b.chapterNumber).map(({ text }) => text)].join('\n')
+    : '';
+  const milestoneBudget = maxChars - milestoneHeading.length - 1 -
+    (summaryBlock ? summaryBlock.length + 2 : 0);
+  let milestones = workspace.volumeMilestonesMd.trim();
+  if (milestoneBudget <= 0) {
+    milestones = '';
+  } else if (milestones.length > milestoneBudget) {
+    const start = milestones.length - milestoneBudget;
+    const nextParagraph = milestones.indexOf('\n', start);
+    milestones = milestones[start - 1] === '\n'
+      ? milestones.slice(start)
+      : nextParagraph >= 0 ? milestones.slice(nextParagraph + 1) : `…${milestones.slice(start + 1)}`;
+    milestones = milestones.trimStart();
+  }
+  return [milestones && `${milestoneHeading}\n${milestones}`, summaryBlock]
+    .filter(Boolean).join('\n\n');
 }
 
 function formatCodexEntryForPrompt(entry: CodexEntry): string {
@@ -591,6 +610,8 @@ export function assessBookVoiceEstablishment(params: {
   const targetProfile = [
     workspace.soulMd,
     workspace.creativeBrief ?? '',
+    workspace.readerIntent?.sourceQuery ?? '',
+    ...(workspace.readerIntent?.confirmedPreferences ?? []),
     ...items.filter((i) => !i.kind.toLowerCase().startsWith('original_calibration'))
       .map((i) => `${i.kind} ${i.title} ${i.text}`),
   ]
@@ -822,7 +843,7 @@ export function selectAdaptiveReferences(params: {
     return withTrace({
       mode: 'reader_correction_recall',
       heading:
-        '=== 读者纠偏唤回参考（读者提示回调语感/节奏，请自然吸收其中的气韵与技法融入后续行文，严禁照搬原著人名或桥段） ===',
+        '=== 读者纠偏唤回参考（读者提示回调语感/节奏，请自然吸收其中的气韵与技法融入后续行文，勿照抄参考段落） ===',
       items: chosen,
       voiceAssessment,
     }, 'reader_correction_recalled', recallBudget);
@@ -851,8 +872,8 @@ export function selectAdaptiveReferences(params: {
     }
     const heading =
       voiceAssessment.reason === 'low_alignment'
-        ? '=== 采风参考语感（前文语感尚未稳定贴合目标气韵，继续提供参考校准，严禁照搬原著人名或剧情） ==='
-        : '=== 采风参考语感（开篇定调阶段参考，仅取节奏气韵与叙事技法，严禁照搬原著人名或剧情） ===';
+        ? '=== 采风参考语感（前文语感尚未稳定贴合目标气韵，继续提供参考校准，勿照抄参考段落） ==='
+        : '=== 采风参考语感（开篇定调阶段参考，仅取节奏气韵与叙事技法，勿照抄参考段落） ===';
     return withTrace({
       mode: 'early_calibration',
       heading,
@@ -910,6 +931,7 @@ export function selectActiveCodexEntries(params: {
   scanText: string;
   priorityScanText?: string;
   nextChapterNumber: number;
+  earliestFullProseChapter?: number;
   maxBudgetChars?: number;
   maxRecentExtras?: number;
 }): CodexEntry[] {
@@ -918,6 +940,7 @@ export function selectActiveCodexEntries(params: {
     scanText,
     priorityScanText = '',
     nextChapterNumber,
+    earliestFullProseChapter = nextChapterNumber,
     maxBudgetChars = DEFAULT_CODEX_BUDGET_CHARS,
     maxRecentExtras = 3,
   } = params;
@@ -969,19 +992,38 @@ export function selectActiveCodexEntries(params: {
     if (a.priorityHit !== b.priorityHit) return a.priorityHit ? -1 : 1;
     return b.entry.lastMentionedChapter - a.entry.lastMentionedChapter;
   });
-  for (const { entry } of matched) {
-    tryAdd(entry);
+  for (const { entry, priorityHit } of matched) {
+    if (priorityHit) tryAdd(entry);
   }
 
-  // Tier 3: Immediately adjacent active entries (`lastMentionedChapter >= currentChapter - 1`), never archived
+  // Tier 2.5: Carry unresolved threads established outside the full-prose window.
+  const isDistantThread = (entry: CodexEntry) =>
+    entry.category === 'thread_anchor' && entry.status === 'active' &&
+    entry.introducedChapter > 0 && entry.introducedChapter < earliestFullProseChapter;
+  const matchedIds = new Set(matched.map(({ entry }) => entry.id));
+  const distantThreads = nonArchived.filter((entry) => isDistantThread(entry) && !matchedIds.has(entry.id))
+    .sort((a, b) => a.lastMentionedChapter - b.lastMentionedChapter);
+  let distantAdded = 0;
+  for (const entry of distantThreads) {
+    if (distantAdded >= 2) break;
+    if (tryAdd(entry)) distantAdded++;
+  }
+
+  for (const { entry, priorityHit } of matched) {
+    if (!priorityHit) tryAdd(entry);
+  }
+
+  // Tier 3: Supplemental active entries favor history outside the window.
   const recentCandidates = nonArchived
-    .filter(
-      (e) =>
-        !selectedIds.has(e.id) &&
-        e.status === 'active' &&
-        (nextChapterNumber <= 1 || e.lastMentionedChapter >= nextChapterNumber - 1),
-    )
-    .sort((a, b) => b.lastMentionedChapter - a.lastMentionedChapter);
+    .filter((entry) => !selectedIds.has(entry.id) && entry.status === 'active' && !isDistantThread(entry) &&
+      (entry.lastMentionedChapter >= nextChapterNumber - 1 ||
+        (entry.introducedChapter > 0 && entry.introducedChapter < earliestFullProseChapter &&
+          entry.lastMentionedChapter >= nextChapterNumber - 3)))
+    .sort((a, b) =>
+      Number(b.introducedChapter < earliestFullProseChapter) -
+        Number(a.introducedChapter < earliestFullProseChapter) ||
+      b.lastMentionedChapter - a.lastMentionedChapter,
+    );
 
   let recentAdded = 0;
   for (const entry of recentCandidates) {
@@ -1053,64 +1095,14 @@ export class ContextAssemblerService extends Service {
       priorityScanText,
     ].join('\n');
 
-    const activeCodex = selectActiveCodexEntries({
-      codex: workspace.codex,
-      scanText,
-      priorityScanText,
-      nextChapterNumber,
-      maxBudgetChars: codexBudgetChars,
-    });
-
     const slices: ContextSlice[] = [];
-
-    // 1. Topmost byte-identical soul prefix (DeepSeek Prefix-Cache sweet spot!)
     const soulContent = workspace.soulMd.trim();
-    slices.push({
-      id: 'core.soul_prefix',
-      slot: 'soul_prefix',
-      priority: 100,
-      content: soulContent,
-    });
-
-    // 2. Hierarchical timeline memory (`03_timeline.md`: compacted milestones + recent chapter summaries with verified quotes)
-    const timelineParts: string[] = [];
-    const milestones = recentVolumeMilestones(workspace.volumeMilestonesMd);
-    if (milestones) {
-      timelineParts.push(`【前卷里程碑】\n${milestones}`);
-    }
-    if (workspace.recentSummaries.length > 0) {
-      const recentLines = workspace.recentSummaries
-        .map((s) => {
-          const quotes = s.keyQuotes?.filter((q) => !q.excludedFromPrompt);
-          const quotesText =
-            quotes?.length
-              ? `（关键原话：${quotes
-                  .slice(0, 2)
-                  .map((q) => `[第${q.chapterNumber}章]「${q.quote}」`)
-                  .join('；')}）`
-              : '';
-          return `- 第${s.chapterNumber}章《${s.title}》：${s.summary}${quotesText}`;
-        })
-        .join('\n');
-      timelineParts.push(`【近期章节脉络】\n${recentLines}`);
-    }
-    if (timelineParts.length > 0) {
+    if (soulContent) {
       slices.push({
-        id: 'core.timeline_memory',
-        slot: 'timeline_memory',
-        priority: 80,
-        content: timelineParts.join('\n\n'),
-      });
-    }
-
-    // 3. On-demand awakened Codex entries ONLY (dormant items consume 0 tokens; archived entries can be recalled!)
-    if (activeCodex.length > 0) {
-      const codexLines = activeCodex.map((e) => formatCodexEntryForPrompt(e)).join('\n');
-      slices.push({
-        id: 'core.codex_active',
-        slot: 'codex_active',
-        priority: 60,
-        content: codexLines,
+        id: 'core.soul_prefix',
+        slot: 'soul_prefix',
+        priority: 100,
+        content: soulContent,
       });
     }
 
@@ -1155,79 +1147,74 @@ export class ContextAssemblerService extends Service {
     const creativeBriefBlock = creativeBriefText
       ? `\n\n【创作简报 · creative_brief】\n${creativeBriefText}`
       : '';
-    const stablePrefixPrompt = `你正在连载长篇中文小说《${bookTitle}》。让人物的选择推动故事，写出这部作品自己的声音。${vibeLine}
+    const legacyPrefix = `你正在连载长篇中文小说《${bookTitle}》。让人物的选择推动故事，写出这部作品自己的声音。${vibeLine}
 需要新配角、新地名、新功法或新物件时，请自然起名并自由发挥，后台助理会自动记入手记防止前后重名或穿帮。
 输出格式：直接输出纯净中文正文（禁止 JSON 或前言后记），第一行写 \`# 第X章 章节标题\`，空一行后一气呵成写出 2200~3000 字完整章节。
 
 【本书手记 · 01_soul.md】
 ${soulPrefixBody}${creativeBriefBlock}`;
 
-    const timelineBody = bySlot('timeline_memory');
-    const codexBody = bySlot('codex_active');
+    const intent = workspace.readerIntent;
+    const stablePrefixPrompt = intent
+      ? [
+          `你正在连载中文小说《${bookTitle}》。按读者想看的路子写自然、生动、让人入戏的完整章节，顺着已有正文续写。首行用 # 第X章 章节名，空一行后直接写正文。`,
+          [
+            '=== 读者灵感与偏好（原始原话，请忠实遵循其题材路子、口味与创作方向） ===',
+            `原始灵感：${intent.sourceQuery}`,
+            ...intent.confirmedPreferences.map((preference) => `- ${preference}`),
+          ].join('\n'),
+          soulPrefixBody && `=== 01_soul.md（已从正文长出的本书气质与主轴） ===\n${soulPrefixBody}`,
+          creativeBriefText && `=== 创作简报 ===\n${creativeBriefText}`,
+        ].filter(Boolean).join('\n\n')
+      : legacyPrefix;
     const whisperBody = bySlot('whisper_tail');
-    let openingNudge = '';
-    if (nextChapterNumber === 1) {
-      const openingGoal = vibe ? ` 开场目标：${vibe.openingHookGoal}` : '';
-      if (vibe?.preset === 'literary_restraint') {
-        openingNudge = `第一场戏从具体的生活触感和动作起笔，让情绪暗流浮在一件私人的小事里，留下一个值得追下去的愿望或约定。${openingGoal}`;
-      } else if (vibe?.preset === 'warm_slice') {
-        openingNudge = `第一场戏让本书独有的麻烦闯进一个有生活触感的场景，逼主角做个小选择。用打趣、护短或默契写出情绪暗流，章末留一个想追下去的私人愿望。${openingGoal}`;
-      } else {
-        openingNudge = `开头几百字直接进戏，让本书独有的危机、反常事件或反转逼主角当场选边。${openingGoal}
-让人物带着各自的算盘撞出火花，省掉客气分工和反复观望，章末留下让人想点下一章的钩子。`;
-      }
-    } else if (nextChapterNumber <= 3 && nextChapterNumber >= 2 && vibe?.preset !== 'literary_restraint') {
-      openingNudge = `黄金三章：把本书的核心设定与人物碰撞放在场上，别让跑腿、盘账或反复核实抢走主线。
-让这次选择加码，最迟第三章末兑现一次具体回报或代价，留下一个回不去的新局面。`;
-    }
     const closingLine =
       nextChapterNumber === 1
         ? `现在请直接翻开第 1 章，写下《${bookTitle}》的开篇正文（以 \`# 第1章 标题\` 开头）：`
         : `现在请顺着上文自然续写第 ${nextChapterNumber} 章完整正文（以 \`# 第${nextChapterNumber}章 标题\` 开头）：`;
-    const closingBlock = [openingNudge, closingLine].filter(Boolean).join('\n\n');
 
-    // 4a. Compute real remaining reference budget AFTER reserving output (4400) + fixed prompt + target recent prose!
     const useRecentFull =
       recentChapters !== undefined && getActiveRecentProseMode() === 'recent_full';
-    const targetWindowChapters = getTargetRecentProseWindow(workspace);
-    const nonEmptyRecentChapters = recentChapters
-      ? recentChapters.filter((ch) => ch.content.trim().length > 0)
-      : [];
-    const targetProseChapters = nonEmptyRecentChapters.slice(-targetWindowChapters);
+    const targetWindow = getTargetRecentProseWindow(workspace);
+    const nonEmptyRecentChapters = recentChapters?.filter((ch) => ch.content.trim()) ?? [];
+    const targetProseChapters = useRecentFull ? nonEmptyRecentChapters.slice(-targetWindow) : [];
     const activeProseHeading =
-      targetWindowChapters === 1 ? VOLUME_SHIFT_PROSE_HEADING : RECENT_FULL_PROSE_HEADING;
-
-    const targetRecentProseChars = useRecentFull
-      ? targetProseChapters.map(formatRecentChapterBlock).join('\n\n').length
-      : Math.min(LEGACY_RECENT_TAIL_CHARS, legacyTail.trim().length);
-    const latestChapterChars =
-      useRecentFull && targetProseChapters.length > 0
-        ? formatRecentChapterBlock(targetProseChapters[targetProseChapters.length - 1]!).length
-        : targetRecentProseChars;
+      targetWindow === 1 ? VOLUME_SHIFT_PROSE_HEADING : RECENT_FULL_PROSE_HEADING;
 
     const windowTokens = params.contextWindowTokens === undefined
       ? resolveWriterContextBudgetTokens(params.modelName, params.providerType)
       : getWriterContextBudgetOverride() ?? params.contextWindowTokens;
     const totalInputCharBudget = computeInputCharBudget(windowTokens);
-    const baseFixedPromptChars =
-      stablePrefixPrompt.length +
-      timelineBody.length +
-      codexBody.length +
-      whisperBody.length +
-      bySlot('recent_prose').length +
-      bySlot('reference_pack').length +
-      closingBlock.length +
-      activeProseHeading.length +
-      240;
+    const timelineBudgetChars = Math.min(MAX_TIMELINE_MEMORY_CHARS, Math.floor(totalInputCharBudget * 0.3));
 
-    const freeCharsAfterTargetProse = Math.max(
-      0,
-      totalInputCharBudget - baseFixedPromptChars - targetRecentProseChars,
-    );
-    const freeCharsAfterLatestChapter = Math.max(
-      0,
-      totalInputCharBudget - baseFixedPromptChars - latestChapterChars,
-    );
+    const memoryFor = (includedChapterNumbers: number[]) => {
+      const timeline = buildTimelineMemory(workspace, includedChapterNumbers, timelineBudgetChars);
+      const activeCodex = selectActiveCodexEntries({
+        codex: workspace.codex,
+        scanText,
+        priorityScanText,
+        nextChapterNumber,
+        earliestFullProseChapter: includedChapterNumbers[0],
+        maxBudgetChars: codexBudgetChars,
+      });
+      const codex = activeCodex.map(formatCodexEntryForPrompt).join('\n');
+      return { timeline, activeCodex, codex };
+    };
+
+    const extensionTimelineChars = bySlot('timeline_memory').length;
+    const extensionCodexChars = bySlot('codex_active').length;
+    const fixedPromptChars = stablePrefixPrompt.length + whisperBody.length +
+      bySlot('recent_prose').length + closingLine.length + extensionTimelineChars +
+      extensionCodexChars + 160;
+    const freeCharsAfterProse = (chapters: RecentChapterInput[]) => {
+      const { timeline, codex } = memoryFor(chapters.map((ch) => ch.chapterNumber));
+      const proseChars = useRecentFull
+        ? chapters.map(formatRecentChapterBlock).join('\n\n').length
+        : Math.min(LEGACY_RECENT_TAIL_CHARS, legacyTail.trim().length);
+      const headingChars = useRecentFull ? activeProseHeading.length : LEGACY_PROSE_HEADING.length;
+      return Math.max(0, totalInputCharBudget - fixedPromptChars - headingChars -
+        bySlot('reference_pack').length - timeline.length - codex.length - proseChars - 80);
+    };
 
     // 3.5 Adaptive reference bundle consumption: (a) whole excerpt first -> (b) complete paragraph -> (c) reserve recent prose & output
     const referenceSelection = selectAdaptiveReferences({
@@ -1236,8 +1223,8 @@ ${soulPrefixBody}${creativeBriefBlock}`;
       recentProseTail: legacyTail,
       recentChaptersCount: nonEmptyRecentChapters.length,
       recentChapters: nonEmptyRecentChapters,
-      availableBudgetChars: freeCharsAfterTargetProse,
-      reservedFallbackBudgetChars: freeCharsAfterLatestChapter,
+      availableBudgetChars: freeCharsAfterProse(targetProseChapters),
+      reservedFallbackBudgetChars: freeCharsAfterProse(targetProseChapters.slice(-1)),
     });
     if (referenceSelection.items.length > 0) {
       const refLines = referenceSelection.items
@@ -1258,49 +1245,39 @@ ${soulPrefixBody}${creativeBriefBlock}`;
     }
 
     const referenceBody = bySlot('reference_pack');
+    const refHeading = referenceSelection.heading ||
+      '=== 按需参考语感（仅作节奏气韵参考，勿照抄参考段落） ===';
+    const remainingProseBudget = (included: number[], heading: string) => {
+      const { timeline, codex } = memoryFor(included);
+      return Math.max(0, totalInputCharBudget - fixedPromptChars - heading.length -
+        timeline.length - codex.length - referenceBody.length -
+        (referenceBody ? refHeading.length : 0));
+    };
+    const legacyProseBudget = useRecentFull ? 0
+      : Math.min(LEGACY_RECENT_TAIL_CHARS, remainingProseBudget([], LEGACY_PROSE_HEADING));
+    const prose = useRecentFull
+      ? buildBudgetedRecentProse(targetProseChapters, activeProseHeading, remainingProseBudget)
+      : {
+          heading: LEGACY_PROSE_HEADING,
+          content: legacyProseBudget > 0 ? legacyTail.trim().slice(-legacyProseBudget) : '',
+          includedChapterNumbers: [],
+        };
 
-    // 4b. Recent prose slot: formal default `recent_full` (2 chapters, narrowed to 1 chapter after volume shift)
-    // with dynamic budget degradation; `NOVEL_HARNESS_RECENT_PROSE_MODE=legacy_tail` keeps 1800-char rollback.
-    let recentProseHeading = LEGACY_PROSE_HEADING;
-
-    if (useRecentFull) {
-      const referenceHeading =
-        referenceSelection.heading ||
-        '=== 按需场景参考（本书自身语感已立，请以近章正文为主，以下仅作当前场景技法辅助） ===';
-      const fixedPromptChars =
-        stablePrefixPrompt.length +
-        timelineBody.length +
-        codexBody.length +
-        referenceBody.length +
-        (referenceBody ? referenceHeading.length : 0) +
-        whisperBody.length +
-        bySlot('recent_prose').length +
-        closingBlock.length +
-        activeProseHeading.length +
-        160;
-      const budgeted = buildBudgetedRecentProse(
-        recentChapters,
-        Math.max(0, totalInputCharBudget - fixedPromptChars),
-        targetWindowChapters,
-      );
-      recentProseHeading = budgeted.heading;
-      if (budgeted.content.trim()) {
-        slices.push({
-          id: 'core.recent_prose',
-          slot: 'recent_prose',
-          priority: 40,
-          content: budgeted.content,
-        });
-      }
-    } else if (legacyTail.trim()) {
+    const { timeline, activeCodex, codex } = memoryFor(prose.includedChapterNumbers);
+    if (timeline) {
       slices.push({
-        id: 'core.recent_prose',
-        slot: 'recent_prose',
-        priority: 40,
-        content: legacyTail.trim().slice(-LEGACY_RECENT_TAIL_CHARS),
+        id: 'core.timeline_memory', slot: 'timeline_memory', priority: 80, content: timeline,
       });
     }
+    if (codex) {
+      slices.push({ id: 'core.codex_active', slot: 'codex_active', priority: 60, content: codex });
+    }
+    if (prose.content) {
+      slices.push({ id: 'core.recent_prose', slot: 'recent_prose', priority: 40, content: prose.content });
+    }
 
+    const timelineBody = bySlot('timeline_memory');
+    const codexBody = bySlot('codex_active');
     const dynamicSections: string[] = [];
 
     if (timelineBody) {
@@ -1312,22 +1289,19 @@ ${soulPrefixBody}${creativeBriefBlock}`;
     }
 
     if (referenceBody) {
-      const refHeading =
-        referenceSelection.heading ||
-        '=== 按需参考语感（仅作节奏气韵参考，严禁照搬原著人名或剧情） ===';
       dynamicSections.push(`${refHeading}\n${referenceBody}`);
     }
 
     const recentProseBody = bySlot('recent_prose');
     if (recentProseBody) {
-      dynamicSections.push(`${recentProseHeading}\n${recentProseBody}`);
+      dynamicSections.push(`${prose.heading}\n${recentProseBody}`);
     }
 
     if (whisperBody) {
       dynamicSections.push(`=== 04_whisper.md（轻耳语） ===\n${whisperBody}`);
     }
 
-    dynamicSections.push(closingBlock);
+    dynamicSections.push(closingLine);
 
     return {
       stablePrefixPrompt,

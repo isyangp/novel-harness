@@ -15,6 +15,7 @@ export interface ModelInvocationRequest {
   enablePrefixCache: boolean;
   jsonMode?: boolean;
   maxTokens?: number;
+  timeoutMs?: number;
   signal?: AbortSignal;
 }
 

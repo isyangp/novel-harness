@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { HarnessRuntimeConfig } from '@novel-harness/contracts';
+import type { HarnessRuntimeConfig, ProviderEndpointConfig } from '@novel-harness/contracts';
 import { CanonStore } from '@novel-harness/canon';
 import { resolveWriterContextBudgetTokens } from '@novel-harness/crew';
 import {
@@ -13,7 +13,9 @@ import {
   ensureIsolatedSandboxDir,
   NovelHarnessKernel,
   ProviderRequestError,
+  type ModelInvocationRequest,
 } from '@novel-harness/kernel';
+import { resolveLocalRuntimeTimeouts } from '../packages/kernel/src/localRuntimes.js';
 import { createNovelHarnessServer } from '../apps/server/src/index.js';
 
 let tempDir = '';
@@ -568,6 +570,87 @@ describe('V3.7 Local Subscription Agent Runtimes (Codex / Antigravity / dsh)', (
     }
   });
 
+  it('extends first-token deadlines for high reasoning and honors explicit timeouts', () => {
+    vi.stubEnv('NOVEL_HARNESS_LOCAL_TIMEOUT_MS', undefined);
+    vi.stubEnv('NOVEL_HARNESS_LOCAL_FIRST_TOKEN_TIMEOUT_MS', undefined);
+    const provider: ProviderEndpointConfig = {
+      id: 'antigravity_local', name: 'Antigravity', type: 'antigravity_local',
+      enabled: true, defaultModel: 'gemini-4-carbon-medium',
+    };
+    const request: ModelInvocationRequest = {
+      pluginId: 'test.agy.timeout', role: 'prose_renderer', temperature: 0,
+      stablePrefixPrompt: '写小说', dynamicUserPrompt: '写一章', enablePrefixCache: false,
+    };
+    const resolve = (model = provider.defaultModel, configured = provider, req = request) =>
+      resolveLocalRuntimeTimeouts(req, configured, model, true);
+    expect(resolve().firstTokenTimeoutMs).toBe(120_000);
+    expect(resolve('gemini-4-neon-xhigh')).toMatchObject({
+      firstTokenTimeoutMs: 240_000, requestTimeoutMs: 300_000,
+    });
+    expect(resolve(undefined, { ...provider, reasoningEffort: 'high' }).firstTokenTimeoutMs).toBe(240_000);
+    expect(resolve(undefined, { ...provider, reasoningEffort: 'xhigh' }).firstTokenTimeoutMs).toBe(240_000);
+    expect(resolve('gemini-4-neon-xhigh', { ...provider, timeoutMs: 500 }).requestTimeoutMs).toBe(500);
+    vi.stubEnv('NOVEL_HARNESS_LOCAL_TIMEOUT_MS', '2000');
+    vi.stubEnv('NOVEL_HARNESS_LOCAL_FIRST_TOKEN_TIMEOUT_MS', '900');
+    expect(resolve('gemini-4-neon-xhigh')).toMatchObject({ firstTokenTimeoutMs: 900, requestTimeoutMs: 2000 });
+    expect(resolve('gemini-4-neon-xhigh', provider, { ...request, timeoutMs: 150 })).toMatchObject({
+      firstTokenTimeoutMs: 150, requestTimeoutMs: 150, overallTimeoutMs: 150,
+    });
+  });
+
+  it('re-arms the non-streaming timeout on progress and caps a continuously active CLI', async () => {
+    vi.stubEnv('NOVEL_HARNESS_LOCAL_TIMEOUT_MS', undefined);
+    vi.stubEnv('NOVEL_HARNESS_LOCAL_FIRST_TOKEN_TIMEOUT_MS', undefined);
+    const binaryPath = createExecutableNodeWrapper('mock-agy-progress', `
+      let input = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', (chunk) => { input += chunk; });
+      const progress = (update) => console.log(JSON.stringify({ event: 'step_update', step_update: update }));
+      process.stdin.on('end', () => {
+        progress({ step_type: 'agent_response', text_delta: '首段' });
+        if (input.includes('STALL')) {
+          setInterval(() => {}, 1000);
+          return;
+        }
+        if (input.includes('ENDLESS')) {
+          setInterval(() => progress({ step_type: 'agent_response', text_delta: '继续' }), 50);
+          return;
+        }
+        setTimeout(() => progress({ step_type: 'thinking', state: 'ACTIVE' }), 550);
+        setTimeout(() => progress({ step_type: 'agent_response', text_delta: '续段' }), 1100);
+        setTimeout(() => {
+          const result = { event: 'result', result: { status: 'SUCCESS', response: '首段续段' } };
+          process.stdout.write(JSON.stringify(result) + '\\n', () => process.exit(0));
+        }, 1250);
+      });
+    `);
+    const kernel = new NovelHarnessKernel({ dbPath: ':memory:' });
+    try {
+      kernel.router.updateConfig({
+        providers: [{
+          id: 'antigravity_local', name: 'Antigravity', type: 'antigravity_local', binaryPath,
+          enabled: true, defaultModel: 'gemini-4-carbon-medium', runtimeMode: 'cli',
+        }],
+      });
+      kernel.router.applyGlobalProvider('antigravity_local');
+      kernel.router.setProviderRuntimeOptions({ requestTimeoutMs: 1000 });
+      const invoke = (dynamicUserPrompt: string, timeoutMs?: number) => kernel.router.invoke({
+        pluginId: 'test.agy.nonstream.timeout', role: 'empathy_intake',
+        stablePrefixPrompt: '输出封面资料', dynamicUserPrompt, timeoutMs,
+      });
+      await expect(invoke('PROGRESS')).resolves.toMatchObject({ text: '首段续段' });
+      kernel.router.setProviderRuntimeOptions({ requestTimeoutMs: 400 });
+      await expect(invoke('STALL')).rejects.toMatchObject({
+        category: 'timeout', message: 'Antigravity CLI 响应超时（>400ms）',
+      });
+      await expect(invoke('ENDLESS', 450)).rejects.toMatchObject({
+        category: 'timeout', message: 'Antigravity CLI 总超时（>450ms）',
+      });
+    } finally {
+      await kernel.stop();
+    }
+  });
+
   it('5. Antigravity SDK sidecar streams NDJSON with system/user separation, aborts cleanly, and real agy_sidecar.py parses cleanly under python3', async () => {
     // Verify real agy_sidecar.py has valid Python 3 syntax & --check outputs JSON cleanly
     const realSidecarPath = path.resolve(process.cwd(), 'packages/kernel/scripts/agy_sidecar.py');
@@ -933,14 +1016,14 @@ describe('V3.7 Local Subscription Agent Runtimes (Codex / Antigravity / dsh)', (
     }
   });
 
-  it('7. Context budget allocates 32768 for Antigravity/Gemini/Codex/dsh routes while keeping unknown local conservative', () => {
+  it('7. Context budget allocates 65536 for Antigravity/Gemini/Codex/dsh routes while keeping unknown local conservative', () => {
     vi.stubEnv('NOVEL_HARNESS_WRITER_CONTEXT_BUDGET_TOKENS', undefined);
-    expect(resolveWriterContextBudgetTokens('antigravity-default', 'antigravity_local')).toBe(32768);
-    expect(resolveWriterContextBudgetTokens('pro', 'antigravity_local')).toBe(32768);
-    expect(resolveWriterContextBudgetTokens('flash')).toBe(32768);
-    expect(resolveWriterContextBudgetTokens('gemini-4-neon')).toBe(32768);
-    expect(resolveWriterContextBudgetTokens('codex-default', 'codex_cli')).toBe(32768);
-    expect(resolveWriterContextBudgetTokens('dsh-sdk-minimal', 'dsh_sdk')).toBe(32768);
+    expect(resolveWriterContextBudgetTokens('antigravity-default', 'antigravity_local')).toBe(65536);
+    expect(resolveWriterContextBudgetTokens('pro', 'antigravity_local')).toBe(65536);
+    expect(resolveWriterContextBudgetTokens('flash', 'antigravity_local')).toBe(65536);
+    expect(resolveWriterContextBudgetTokens('gemini-4-neon')).toBe(65536);
+    expect(resolveWriterContextBudgetTokens('codex-default', 'codex_cli')).toBe(65536);
+    expect(resolveWriterContextBudgetTokens('dsh-sdk-minimal', 'dsh_sdk')).toBe(65536);
     expect(resolveWriterContextBudgetTokens('unknown-local')).toBe(16384);
     expect(resolveWriterContextBudgetTokens('standin')).toBe(16384);
     expect(resolveWriterContextBudgetTokens('local/tiny', 'codex_cli')).toBe(16384);

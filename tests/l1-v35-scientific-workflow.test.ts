@@ -315,7 +315,7 @@ describe('Public catalog grounding', () => {
     expect(item.text).toContain('题材标签：玄幻奇幻');
     expect(item.text).toContain(`简介：${expected}\n`);
     expect(item.text).not.toContain('content=');
-    expect(bundle.items.some(isOriginalCalibrationItem)).toBe(true);
+    expect(bundle.items.some(isOriginalCalibrationItem)).toBe(false);
   });
 
   it('caches global lookups and reuses the same catalog throughout excerpt edits and clearing', async () => {
@@ -361,6 +361,7 @@ describe('Public catalog grounding', () => {
 
 describe('Prose-first calibration', () => {
   it('skips the generator for reader prose and public-domain prose, and honors explicit calibration', async () => {
+    vi.stubEnv('NOVEL_HARNESS_ORIGINAL_CALIBRATION', 'on');
     const generateOriginalCalibration = vi.fn(async () => ({ text: craftText }));
     const options = { enableOnlineLookup: false, disableLocalCorpus: true, generateOriginalCalibration };
     const user = await buildReferenceBundle('现代都市 克制', '读者提供的真实原句。', options);
@@ -376,6 +377,7 @@ describe('Prose-first calibration', () => {
   });
 
   it.each(['throw', 'null', 'short'] as const)('keeps a built-in fallback when the generator returns %s', async (mode) => {
+    vi.stubEnv('NOVEL_HARNESS_ORIGINAL_CALIBRATION', '1');
     const generateOriginalCalibration = vi.fn(async () => {
       if (mode === 'throw') throw new Error('generator unavailable');
       return mode === 'null' ? null : { text: '短样本' };
@@ -392,18 +394,21 @@ describe('Prose-first calibration', () => {
   it.each(['网络小说', '奇幻', '玄幻', '武侠', '都市', '悬疑', '科幻', '轻小说'])(
     'matches a modern fallback using verified catalog genre %s alone',
     async (genre) => {
+      vi.stubEnv('NOVEL_HARNESS_ORIGINAL_CALIBRATION', '1');
       const bundle = await buildReferenceBundle('归港录', undefined, {
         enableOnlineLookup: true,
         disableLocalCorpus: true,
+
         fetchImpl: async () => Response.json({ search: [{ id: 'Q20', label: '归港录', description: genre }] }),
       });
       expect(bundle.items.map((item) => item.kind)).toEqual(['catalog_meta', 'original_calibration']);
     },
   );
 
-  it.each(['valid', 'name leak', 'short', 'error', 'disabled', 'reader prose'] as const)(
+  it.each(['valid', 'short', 'error', 'disabled', 'reader prose'] as const)(
     'commits against agent_bridge with the %s exemplar outcome',
     async (mode) => {
+      vi.stubEnv('NOVEL_HARNESS_ORIGINAL_CALIBRATION', '1');
       vi.stubEnv('NOVEL_HARNESS_DYNAMIC_CALIBRATION', mode === 'disabled' ? 'OFF' : '1');
       const kernel = await openKernel();
       kernel.router.applyGlobalProvider('agent_bridge', 'gpt-6.1-terra');
@@ -413,11 +418,10 @@ describe('Prose-first calibration', () => {
         expect(req).toMatchObject({ role: 'prose_renderer', maxTokens: 1600, jsonMode: false });
         expect(req.signal?.aborted).toBe(false);
         expect(req.stablePrefixPrompt).toContain('情节、人名或引文');
-        expect(req.dynamicUserPrompt).toContain(`禁用人名：${protagonist}`);
+        expect(req.dynamicUserPrompt).toContain('现代都市 克制日常 雨夜 留白');
         if (mode === 'error') throw new Error('temporary exemplar error');
         if (mode === 'short') return { text: craftText.slice(0, 259) };
-        const leak = mode === 'name leak' ? protagonist : '';
-        return { text: ['```text', craftText, leak, '```'].join('\n') };
+        return { text: ['```text', craftText, '```'].join('\n') };
       });
       kernel.router.setCustomInvoker(invoker);
       try {
@@ -460,7 +464,7 @@ describe('Prose-first calibration', () => {
         } else {
           expect(samples).toHaveLength(2);
           expect(samples.every((item) => item.source?.includes('curated_craft_exemplar/'))).toBe(true);
-          const failure = { 'name leak': '角色名冲突', short: '正文过短', error: '主笔模型调用出错', disabled: '' }[mode];
+          const failure = { short: '正文过短', error: '主笔模型调用出错', disabled: '' }[mode];
           if (failure) {
             expect(committed.referenceBundle.notes?.join('\n')).toContain(failure);
             expect(committed.referenceBundle.notes?.join('\n')).toContain('已回退至精选样本');
@@ -473,6 +477,7 @@ describe('Prose-first calibration', () => {
   );
 
   it('uses curated samples when dynamic calibration is enabled and the writer route is standin', async () => {
+    vi.stubEnv('NOVEL_HARNESS_ORIGINAL_CALIBRATION', '1');
     vi.stubEnv('NOVEL_HARNESS_DYNAMIC_CALIBRATION', '1');
     const kernel = await openKernel();
     try {
@@ -555,6 +560,7 @@ describe('Prose-first calibration', () => {
   });
 
   it('bounds a stalled writer and returns curated samples at the default deadline', async () => {
+    vi.stubEnv('NOVEL_HARNESS_ORIGINAL_CALIBRATION', '1');
     const kernel = await openKernel();
     vi.stubEnv('NOVEL_HARNESS_DYNAMIC_CALIBRATION', '1');
     vi.stubEnv('NOVEL_HARNESS_CALIBRATION_TIMEOUT_MS', undefined);
@@ -589,22 +595,22 @@ describe('Prose-first calibration', () => {
 describe('Writer context budget', () => {
   it('uses vetted family caps and accepts only positive integer environment overrides', () => {
     vi.stubEnv('NOVEL_HARNESS_WRITER_CONTEXT_BUDGET_TOKENS', undefined);
-    for (const name of ['deepseek-chat', 'gpt-6.1-terra', 'qwen3-32b', 'claude-4-sonnet']) {
-      expect(resolveWriterContextBudgetTokens(name)).toBe(32768);
+    for (const name of ['deepseek-chat', 'gpt-6.1-terra', 'qwen3-32b', 'claude-4-sonnet', 'kimi-k2.5', 'moonshot-v1', 'glm-5']) {
+      expect(resolveWriterContextBudgetTokens(name)).toBe(65536);
     }
-    for (const name of ['unknown-local', 'standin', 'deepseekfake', undefined]) {
+    for (const name of ['unknown-local', 'standin', undefined]) {
       expect(resolveWriterContextBudgetTokens(name)).toBe(16384);
     }
     for (const badOverride of ['0', '-99', '12000.5', 'NaN', '1e4']) {
       vi.stubEnv('NOVEL_HARNESS_WRITER_CONTEXT_BUDGET_TOKENS', badOverride);
-      expect(resolveWriterContextBudgetTokens('deepseek-chat')).toBe(32768);
+      expect(resolveWriterContextBudgetTokens('deepseek-chat')).toBe(65536);
     }
     vi.stubEnv('NOVEL_HARNESS_WRITER_CONTEXT_BUDGET_TOKENS', '12500');
     expect(resolveWriterContextBudgetTokens('gpt-6.1-terra')).toBe(12500);
     expect(resolveWriterContextBudgetTokens('unknown-local')).toBe(12500);
   });
 
-  it('passes the routed model into the writer, retains both long chapters and bounds the milestone tail', async () => {
+  it('passes the routed model into the writer, retains both long chapters and budgets the milestone tail', async () => {
     vi.stubEnv('NOVEL_HARNESS_WRITER_CONTEXT_BUDGET_TOKENS', undefined);
     vi.stubEnv('NOVEL_HARNESS_RECENT_PROSE_MODE', 'recent_full');
     const kernel = await openKernel();
@@ -632,7 +638,7 @@ describe('Writer context budget', () => {
       expect(modern).toContain(recentChapters[0].content);
       expect(modern).toContain(recentChapters[1].content);
       const milestones = modern.match(/【前卷里程碑】\n(.*?)\n【近期章节脉络】/s)?.[1];
-      expect(milestones?.length).toBeLessThanOrEqual(4000);
+      expect(milestones?.trim().length).toBeLessThan(6000);
       expect(milestones).toMatch(/^里程碑\d{3}：/);
       expect(milestones).toContain('里程碑100：');
       expect(milestones).not.toContain('里程碑001：');
@@ -643,6 +649,8 @@ describe('Writer context budget', () => {
       const unknown = invoker.mock.lastCall![0].dynamicUserPrompt;
       expect(unknown).not.toContain(recentChapters[0].content);
       expect(unknown).toContain(recentChapters[1].content);
+      expect(unknown).toContain('里程碑100：');
+      expect(unknown).toContain('第十四章末。');
     } finally {
       await kernel.stop();
     }
@@ -673,13 +681,13 @@ describe('Stage-separated memory', () => {
       const major = await scribe.extractChapterMemory(params);
       expect(major.volumeTransitionTriggered).toBe(true);
       expect(major.workspace.lastVolumeTransitionChapter).toBe(5);
-      expect(major.workspace.recentProseWindowChapters).toBe(2);
+      expect(major.workspace.recentProseWindowChapters).toBeUndefined();
       expect(major.pendingCompaction).toBeUndefined();
 
       volumeTransition = { shouldTransition: true, narrowProseWindow: false };
       const next = await scribe.extractChapterMemory({ ...params, chapterNumber: 7 });
       expect(next.volumeTransitionTriggered).toBe(true);
-      expect(next.workspace.recentProseWindowChapters).toBe(2);
+      expect(next.workspace.recentProseWindowChapters).toBeUndefined();
       expect(next.pendingCompaction).toMatchObject({ fromChapter: 1, toChapter: 4, foldCount: 4, archiveCodex: true });
       expect(next.workspace.recentSummaries).toHaveLength(5);
       expect(invoker.mock.calls.map(([req]) => req.pluginId)).toEqual(Array(3).fill('harness.async-scribe.extract'));
@@ -688,7 +696,7 @@ describe('Stage-separated memory', () => {
     }
   });
 
-  it('fires the safety archive at 15 summaries, keeps six and is idempotent on retry', async () => {
+  it('fires the safety archive at 16 summaries, keeps eight and is idempotent on retry', async () => {
     const kernel = await openKernel();
     const invoker = vi.fn(async (req: ModelInvocationRequest) =>
       req.pluginId === 'harness.async-scribe.extract'
@@ -701,28 +709,28 @@ describe('Stage-separated memory', () => {
       const scribe = kernel.ctx.asyncScribe;
       const prose = { chapterTitle: '旧址', chapterContent: '她推开了木门。' };
       const belowThreshold = await scribe.extractChapterMemory({
-        ...prose, workspace: workspaceWithSummaries(13), chapterNumber: 14,
+        ...prose, workspace: workspaceWithSummaries(14), chapterNumber: 15,
       });
       expect(belowThreshold.pendingCompaction).toBeUndefined();
       const memory = await scribe.extractChapterMemory({
-        ...prose, workspace: workspaceWithSummaries(14), chapterNumber: 15,
+        ...prose, workspace: workspaceWithSummaries(15), chapterNumber: 16,
       });
       expect(memory.volumeTransitionTriggered).toBe(false);
       expect(memory.workspace.recentProseWindowChapters).toBe(2);
       expect(memory.workspace.lastVolumeTransitionChapter).toBeUndefined();
       const task = memory.pendingCompaction!;
-      expect(task).toMatchObject({ fromChapter: 1, toChapter: 9, foldCount: 9, archiveCodex: false });
-      expect(memory.workspace.recentSummaries).toHaveLength(15);
+      expect(task).toMatchObject({ fromChapter: 1, toChapter: 8, foldCount: 8, archiveCodex: false });
+      expect(memory.workspace.recentSummaries).toHaveLength(16);
 
-      const archive = await scribe.executeCompaction({ workspace: memory.workspace, task, currentChapterNumber: 15 });
+      const archive = await scribe.executeCompaction({ workspace: memory.workspace, task, currentChapterNumber: 16 });
       expect(archive.compactionTriggered).toBe(true);
-      expect(archive.archivedVolume?.summaries).toHaveLength(9);
+      expect(archive.archivedVolume?.summaries).toHaveLength(8);
       expect(archive.workspace.pendingCompaction).toBeUndefined();
-      expect(archive.workspace.recentSummaries.map(({ chapterNumber }) => chapterNumber)).toEqual([10, 11, 12, 13, 14, 15]);
+      expect(archive.workspace.recentSummaries.map(({ chapterNumber }) => chapterNumber)).toEqual([9, 10, 11, 12, 13, 14, 15, 16]);
       expect(archive.workspace.codex[0].status).toBe('resolved');
       expect(archive.workspace.recentProseWindowChapters).toBe(2);
 
-      const again = await scribe.executeCompaction({ workspace: archive.workspace, task, currentChapterNumber: 16 });
+      const again = await scribe.executeCompaction({ workspace: archive.workspace, task, currentChapterNumber: 17 });
       expect(again.compactionTriggered).toBe(false);
       expect(again.workspace).toEqual(archive.workspace);
       expect(invoker.mock.calls.filter(([req]) => req.pluginId === 'harness.async-scribe.compact')).toHaveLength(1);

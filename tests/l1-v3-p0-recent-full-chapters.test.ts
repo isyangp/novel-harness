@@ -64,7 +64,7 @@ async function setupV3PilotHarness(options: {
     activeProfile: 'webnovel-flow',
     pipelineVersion: 'v3',
   });
-  kernel.router.applyGlobalProvider('agent_bridge', 'p0-prompt-capture');
+  kernel.router.applyGlobalProvider('agent_bridge', 'gpt-6.2-sol');
 
   const writerCalls: CapturedWriterCall[] = [];
   let activeTag = options.chapterTag ?? 'MAIN';
@@ -205,7 +205,7 @@ async function waitForLookAheadReady(
   );
 }
 
-describe('v3 续写「近章全文」正式流程：默认两章全文 / legacy_tail 回退 / 1~4章序列 / 分叉隔离 / 预算降级 / LookAhead 统一与异策略拒领', () => {
+describe('v3 续写「近章全文」正式流程：自适应近章全文 / legacy_tail 回退 / 1~4章序列 / 分叉隔离 / 预算降级 / LookAhead 统一与异策略拒领', () => {
   const origMode = process.env.NOVEL_HARNESS_RECENT_PROSE_MODE;
   const origBudget = process.env.NOVEL_HARNESS_WRITER_CONTEXT_BUDGET_TOKENS;
 
@@ -256,7 +256,7 @@ describe('v3 续写「近章全文」正式流程：默认两章全文 / legacy_
     }
   });
 
-  it('2. 开关缺失时正式默认 recent_full：5259字规模下 1~4 章序列精确命中（无 -> 1全 -> 1+2全 -> 2+3全）、带界标、Codex 不因全文常驻唤醒、前缀缓存恒定', async () => {
+  it('2. 开关缺失时正式默认 recent_full：5259字规模下 1~4 章序列精确命中（无 -> 1全 -> 1+2全 -> 1+2+3全）、带界标、Codex 不因全文常驻唤醒、前缀缓存恒定', async () => {
     delete process.env.NOVEL_HARNESS_RECENT_PROSE_MODE;
     delete process.env.NOVEL_HARNESS_WRITER_CONTEXT_BUDGET_TOKENS;
 
@@ -270,10 +270,15 @@ describe('v3 续写「近章全文」正式流程：默认两章全文 / legacy_
     });
 
     try {
-      // Pin dormant entry's lastMentionedChapter to 0 so Tier-3 adjacent rule won't wake it on Ch3
-      const { workspace } = await kernel.ctx.storyCrew.getBranchWorkspace(projectId, mainBranchId);
-      const dormant = workspace.codex.find((c) => c.title === '远古残碑')!;
-      dormant.lastMentionedChapter = 0;
+      // Seed the test Codex through the notebook as Ch0 now starts empty.
+      await kernel.ctx.storyCrew.updateBranchWorkspace({
+        projectId,
+        branchId: mainBranchId,
+        patch: { codex: [
+          { id: 'stale-stele', category: 'thread_anchor', title: '远古残碑', lastMentionedChapter: 0 },
+          { id: 'copper-jade', category: 'thread_anchor', title: '赤铜残玦', lastMentionedChapter: 0 },
+        ] },
+      });
 
       const ch1 = await kernel.ctx.storyCrew.produceNextChapter(projectId, mainBranchId);
       // Keep dormant item's lastMentionedChapter stale after Ch1/Ch2 to verify prose-scan isolation
@@ -338,10 +343,10 @@ describe('v3 续写「近章全文」正式流程：默认两章全文 / legacy_
       expect(codexSectionCh3).not.toContain('远古残碑');
       expect(codexSectionCh3).toContain('赤铜残玦');
 
-      // Ch4: sliding window -> full Ch2 + full Ch3, Ch1 evicted!
+      // Ch4: all three complete chapters fit.
       const p4 = writerCalls[3].dynamicUserPrompt;
-      expect(p4).not.toContain('<<< 第1章原文开始');
-      expect(p4).not.toContain('MAIN_CH1_START_MARKER');
+      expect(p4).toContain('<<< 第1章原文开始');
+      expect(p4).toContain('MAIN_CH1_START_MARKER');
       expect(p4).toContain('<<< 第2章原文开始 | 第2章 照骨第2夜 >>>');
       expect(p4).toContain('MAIN_CH2_START_MARKER');
       expect(p4).toContain('MAIN_CH2_END_MARKER');
@@ -400,8 +405,8 @@ describe('v3 续写「近章全文」正式流程：默认两章全文 / legacy_
       expect(promptAlt3).not.toContain('MAIN_CH3_START_MARKER');
       expect(promptAlt3).not.toContain('MAIN_CH4_START_MARKER');
 
-      // Fork Ch4 sees ONLY ancestor Main Ch2 + own-branch Fork Ch3 (ZERO Main Ch1 / Ch3 / Ch4)
-      expect(promptAlt4).not.toContain('MAIN_CH1_START_MARKER');
+      // Fork Ch4 sees both ancestors and Fork Ch3 (ZERO Main Ch3 / Ch4)
+      expect(promptAlt4).toContain('MAIN_CH1_START_MARKER');
       expect(promptAlt4).toContain('MAIN_CH2_START_MARKER');
       expect(promptAlt4).toContain('FORK_CH3_START_MARKER');
       expect(promptAlt4).toContain('FORK_CH3_END_MARKER');
@@ -543,7 +548,7 @@ describe('v3 续写「近章全文」正式流程：默认两章全文 / legacy_
       const promptCh4 = ch4CallsAfter[ch4CallsAfter.length - 1].dynamicUserPrompt;
       expect(promptCh4).toContain('MAIN_CH2_START_MARKER');
       expect(promptCh4).toContain('MAIN_CH3_START_MARKER');
-      expect(promptCh4).not.toContain('MAIN_CH1_START_MARKER');
+      expect(promptCh4).toContain('MAIN_CH1_START_MARKER');
 
       // Legacy prose metadata is still accepted in legacy_tail mode when the generation fingerprint matches.
       process.env.NOVEL_HARNESS_RECENT_PROSE_MODE = 'legacy_tail';

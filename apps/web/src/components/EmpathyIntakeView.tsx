@@ -175,13 +175,13 @@ export function buildRichStepChoice(
   stepFreeWhisper = '',
 ): EmpathyIntakeChoice {
   const questions = resolveStepQuestions(step);
-  const trimmedStepWhisper = stepFreeWhisper.trim() || undefined;
+  const pageWhisper = stepFreeWhisper.trim() ? stepFreeWhisper : undefined;
   const answers: IntakeQuestionAnswer[] = [];
 
   for (const q of questions) {
     const draft = draftsByQuestionId[q.id];
-    const qWhisper = draft?.freeWhisper?.trim() || undefined;
-    const qText = draft?.textValue?.trim() || undefined;
+    const qWhisper = draft?.freeWhisper?.trim() ? draft.freeWhisper : undefined;
+    const qText = draft?.textValue?.trim() ? draft.textValue : undefined;
 
     if (q.kind === 'single') {
       const selectedOptionId = draft?.selectedOptionId?.trim() || undefined;
@@ -228,11 +228,11 @@ export function buildRichStepChoice(
     }
   }
 
-  const isEmpty = answers.length === 0 && !trimmedStepWhisper;
+  const isEmpty = answers.length === 0 && !pageWhisper;
   if (questions.length === 1) {
     const onlyQ = questions[0]!;
     const onlyAns = answers[0];
-    const combinedWhisper = onlyAns?.freeWhisper || trimmedStepWhisper;
+    const combinedWhisper = onlyAns?.freeWhisper || pageWhisper;
     if (onlyQ.kind === 'single') {
       return {
         stepIndex: step.stepIndex,
@@ -263,7 +263,7 @@ export function buildRichStepChoice(
     return {
       stepIndex: step.stepIndex,
       textValue: onlyAns?.textValue,
-      freeWhisper: trimmedStepWhisper,
+      freeWhisper: pageWhisper,
       answers: onlyAns ? [onlyAns] : undefined,
       skipped: isEmpty,
     };
@@ -272,7 +272,7 @@ export function buildRichStepChoice(
   return {
     stepIndex: step.stepIndex,
     answers: answers.length > 0 ? answers : undefined,
-    freeWhisper: trimmedStepWhisper,
+    freeWhisper: pageWhisper,
     skipped: isEmpty,
   };
 }
@@ -873,7 +873,9 @@ export const EmpathyIntakeView: React.FC<Props> = ({
                               }))
                             }
                           >
-                            {opt.label && <div className="slice-label">{opt.label}</div>}
+                            {opt.label && opt.label.trim() !== opt.excerpt.trim() && (
+                              <div className="slice-label">{opt.label}</div>
+                            )}
                             <p className="slice-excerpt">{opt.excerpt}</p>
                             {opt.caption && <p className="slice-caption">{opt.caption}</p>}
                           </button>
@@ -912,7 +914,9 @@ export const EmpathyIntakeView: React.FC<Props> = ({
                                 {isSelected && <Check size={12} />}
                               </span>
                               <div style={{ flex: 1 }}>
-                                {opt.label && <div className="slice-label">{opt.label}</div>}
+                                {opt.label && opt.label.trim() !== opt.excerpt.trim() && (
+                                  <div className="slice-label">{opt.label}</div>
+                                )}
                                 <p className="slice-excerpt">{opt.excerpt}</p>
                                 {opt.caption && <p className="slice-caption">{opt.caption}</p>}
                               </div>
@@ -952,7 +956,9 @@ export const EmpathyIntakeView: React.FC<Props> = ({
                                 {isRanked ? rankIdx + 1 : '·'}
                               </span>
                               <div style={{ flex: 1, textAlign: 'left' }}>
-                                {opt.label && <div className="slice-label">{opt.label}</div>}
+                                {opt.label && opt.label.trim() !== opt.excerpt.trim() && (
+                                  <div className="slice-label">{opt.label}</div>
+                                )}
                                 <p className="slice-excerpt">{opt.excerpt}</p>
                                 {opt.caption && <p className="slice-caption">{opt.caption}</p>}
                               </div>

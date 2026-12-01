@@ -22,7 +22,7 @@ describe('L2 v3.0 服务端 API 闭环：共情采风、SSE 流式吐字、默�
       expect(commitRes.status).toBe(201);
       const projectId = commitRes.data.project.id as string;
       expect(commitRes.data.project.harnessVersion).toBe(3);
-      expect(commitRes.data.project.epigraph.length).toBeGreaterThan(4);
+      expect(commitRes.data.project.prelude?.evocativeQuote).toBe(commitRes.data.project.epigraph);
       // Reader DTO on commit MUST NOT leak workspace!
       expect(commitRes.data.detail.activeSnapshot.workspace).toBeUndefined();
 

@@ -33,6 +33,10 @@ import {
 } from './providers.js';
 
 declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'model-router:config-updated'(): void;
+  }
+
   interface Context {
     modelRouter: ModelRouterService;
   }
@@ -181,6 +185,7 @@ export class ModelRouterService extends Service {
           typeof p.defaultModel !== 'string' ||
           (p.binaryPath !== undefined && typeof p.binaryPath !== 'string') ||
           (p.dshProfile !== undefined && typeof p.dshProfile !== 'string') ||
+          (p.timeoutMs !== undefined && (!Number.isFinite(p.timeoutMs) || p.timeoutMs <= 0)) ||
           (p.reasoningEffort !== undefined && !validEfforts.includes(p.reasoningEffort)) ||
           (p.runtimeMode !== undefined && !validRuntimeModes.includes(p.runtimeMode)),
       ) ||
@@ -196,6 +201,7 @@ export class ModelRouterService extends Service {
     }
     this.store?.saveRuntimeConfig(next);
     this.config = next;
+    this.ctx.emit('model-router:config-updated');
     return this.getConfig();
   }
 
@@ -335,6 +341,7 @@ export class ModelRouterService extends Service {
       enablePrefixCache: req.enablePrefixCache ?? route.enablePrefixCache,
       jsonMode: req.jsonMode,
       maxTokens: req.maxTokens,
+      timeoutMs: req.timeoutMs,
       signal: req.signal,
     };
 
@@ -405,6 +412,7 @@ export class ModelRouterService extends Service {
       enablePrefixCache: req.enablePrefixCache ?? route.enablePrefixCache,
       jsonMode: req.jsonMode,
       maxTokens: req.maxTokens,
+      timeoutMs: req.timeoutMs,
       signal: req.signal,
     };
 

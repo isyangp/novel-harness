@@ -192,6 +192,7 @@ describe('Milestone 1 author notebook and canonical workspace', () => {
       const { canon, ctx, router } = kernel;
       router.updateConfig({ lookAheadEnabled: false });
       const { projectId, branchId, workspacePath } = await openBook(server);
+      await ctx.storyCrew.updateBranchWorkspace({ projectId, patch: { codex: [codex('author-entry')] } });
       const initial = await server.dispatch<WorkspaceResponse>('GET', workspacePath);
       expect(initial.status).toBe(200);
       expect(initial.data.branchId).toBe(branchId);

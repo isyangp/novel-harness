@@ -122,7 +122,7 @@ describe('v3.0 共情采风「随缘，直接翻开第一页」skipAll 回归测
         expect(prompt).toContain('合上书很久以后，哪一幕最容易在夜里忽然浮出来？');
         expect(prompt).toContain('“我早就知道，我救不了你……所以我不是来救你的，我是来陪你的。”');
         expect(prompt).toContain('并附言：「想要护短又宿命的拉扯」');
-        expect(prompt).not.toContain('（用户选择“随缘，直接翻开第一页”，请按原始灵感神韵自然发挥）');
+        expect(prompt).toContain('【读者原始灵感】逆天邪神 火星引力');
         // 保持 v3 基线同口径，不附加额外的一刀切审美新指令
         expect(prompt).not.toContain('严格尊重上述');
       } finally {
@@ -208,7 +208,7 @@ describe('v3.0 共情采风「随缘，直接翻开第一页」skipAll 回归测
         expect(prompt).toContain('并附言：「第一题附言」');
         expect(prompt).toContain('先留一段热乎气和嘴硬斗嘴的日常，再把宿命的浪头一点点压过来。');
         expect(prompt).toContain('并附言：「第二题补充日常节奏」');
-        expect(prompt).not.toContain('（用户选择“随缘，直接翻开第一页”，请按原始灵感神韵自然发挥）');
+        expect(prompt).toContain('【读者原始灵感】逆天邪神 火星引力');
       } finally {
         await kernel.stop();
       }
@@ -250,7 +250,7 @@ describe('v3.0 共情采风「随缘，直接翻开第一页」skipAll 回归测
   });
 
   describe('3. 完全空：真正无答案时保持原随缘路径', () => {
-    it('无前序且当前未选未填（或传 undefined / [] / skipped 项）-> 均命中原始空路径文案', async () => {
+    it('无前序且当前未选未填（或传 undefined / [] / skipped 项）-> 均只透传原始灵感', async () => {
       const kernel = new NovelHarnessKernel({ dbPath: ':memory:' });
       await kernel.ctx.plugin(storyCrewBundlePlugin);
       await kernel.start();
@@ -280,7 +280,7 @@ describe('v3.0 共情采风「随缘，直接翻开第一页」skipAll 回归测
         expect(commitPrompts).toHaveLength(4);
         for (const prompt of commitPrompts) {
           expect(prompt).toContain(
-            '（用户选择“随缘，直接翻开第一页”，请按原始灵感神韵自然发挥）',
+            '【读者原始灵感】逆天邪神 火星引力\n【读者确认的偏好】',
           );
         }
       } finally {
@@ -333,7 +333,7 @@ describe('v3.0 共情采风「随缘，直接翻开第一页」skipAll 回归测
         );
         expect(commitPrompts[0]).toContain('并附言：「希望师徒并肩破局」');
         expect(commitPrompts[1]).toContain(
-          '（用户选择“随缘，直接翻开第一页”，请按原始灵感神韵自然发挥）',
+          '【读者原始灵感】逆天邪神 火星引力\n【读者确认的偏好】',
         );
       } finally {
         await handle.close();
