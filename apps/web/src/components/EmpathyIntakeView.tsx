@@ -38,7 +38,7 @@ interface Props {
   committing: boolean;
   prelude: {
     bookTitle: string;
-    epigraph: string;
+    epigraph?: string;
     referenceSources?: ReferenceSourceAttribution[];
   } | null;
   onCancel: () => void;
@@ -528,11 +528,12 @@ export const EmpathyIntakeView: React.FC<Props> = ({
 
   // ---- Prelude Stage (扉页) ----
   if (prelude) {
+    const epigraph = prelude.epigraph?.trim();
     return (
       <main className="prelude-stage">
         <div className="intake-step-meta">扉页</div>
         <h1 className="prelude-title">{prelude.bookTitle}</h1>
-        <p className="prelude-epigraph">{prelude.epigraph}</p>
+        {epigraph && <p className="prelude-epigraph">{epigraph}</p>}
 
         {displaySources.length > 0 && (
           <div className="prelude-sources-box">

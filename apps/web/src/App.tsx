@@ -362,9 +362,8 @@ export const App: React.FC = () => {
               ? {
                   bookTitle: pendingProjectDetail.project.title,
                   epigraph:
-                    pendingProjectDetail.project.epigraph ||
-                    pendingProjectDetail.project.prelude?.evocativeQuote ||
-                    '',
+                    pendingProjectDetail.project.epigraph ??
+                    pendingProjectDetail.project.prelude?.evocativeQuote,
                   referenceSources:
                     pendingProjectDetail.project.prelude?.referenceSources ??
                     intakeSession.referenceSources,

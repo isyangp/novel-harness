@@ -15,7 +15,7 @@ declare module '@deepseek-ai/cordis' {
 
 export interface DispatchEvaluation {
   shouldTrigger: boolean;
-  reasons: Array<'reader_note' | 'volume_transition' | 'pacing_flat'>;
+  reasons: Array<'reader_note' | 'volume_transition' | 'pacing_flat' | 'early_stall'>;
 }
 
 export interface AdaptiveDispatchResult {
@@ -25,7 +25,12 @@ export interface AdaptiveDispatchResult {
   telemetrySteps: StepTelemetry[];
 }
 
-const MOVEMENT_KEYWORDS = /突破|战|死|杀|伤|逃|揭|变|劫|危机|追杀|叛|决裂|暴露|踏入|离开|约定|冲突|摊牌|崩/;
+const MOVEMENT_KEYWORDS = /突破|反杀|死|斩|重伤|追杀|揭穿|暴露|背叛|决裂|摊牌|崩塌|失守|夺回|改写|缔约|爆发|逆转|翻盘/;
+const STALL_CUES = /仍无从判断|说不准|暂未查明|决定再试|回去再想|继续排查|核对账|检修|报修|按兵不动/;
+const EARLY_STALL_WHISPER = [
+  '下一章让已经摆上场的筹码兑现一次：本书的核心规则当场收取代价，或让主角赢到一件看得见的东西。',
+  '也可以让两个都不肯让步的人当面撞上，把胜负变成下一场戏躲不开的后果。',
+].join('\n');
 
 /**
  * Pure deterministic gate ensuring ~90% of normal chapters make ZERO dispatcher LLM calls!
@@ -34,8 +39,14 @@ export function evaluateDispatchTriggers(params: {
   workspace: StoryWorkspaceSnapshot;
   compactionTriggered: boolean;
   volumeTransitionTriggered?: boolean;
+  chapterNumber?: number;
 }): DispatchEvaluation {
-  const { workspace, compactionTriggered, volumeTransitionTriggered } = params;
+  const {
+    workspace,
+    compactionTriggered,
+    volumeTransitionTriggered,
+    chapterNumber = workspace.recentSummaries.at(-1)?.chapterNumber,
+  } = params;
   const reasons: DispatchEvaluation['reasons'] = [];
 
   // Condition A: Active reader gravity note waiting to be gently woven
@@ -53,13 +64,21 @@ export function evaluateDispatchTriggers(params: {
     reasons.push('volume_transition');
   }
 
-  // Condition C: 4+ consecutive recent chapters show flat pacing with no clear movement/pressure
+  // Condition C: 4+ recent chapters show no consequential movement.
   if (workspace.recentSummaries.length >= 4) {
     const lastFour = workspace.recentSummaries.slice(-4);
     const allFlat = lastFour.every((s) => !MOVEMENT_KEYWORDS.test(s.summary));
     if (allFlat) {
       reasons.push('pacing_flat');
     }
+  }
+
+  if ((chapterNumber === 2 || chapterNumber === 3) &&
+      workspace.vibeProfile?.preset !== 'literary_restraint' &&
+      workspace.recentSummaries.length >= 2 &&
+      workspace.recentSummaries.slice(-2).every(({ summary }) =>
+        STALL_CUES.test(summary) && !MOVEMENT_KEYWORDS.test(summary))) {
+    reasons.push('early_stall');
   }
 
   return {
@@ -101,6 +120,7 @@ export class AdaptiveDispatcherService extends Service {
       workspace: nextWorkspace,
       compactionTriggered,
       volumeTransitionTriggered,
+      chapterNumber,
     });
 
     const manualWhisper = getManualWhisper(workspace);
@@ -129,6 +149,16 @@ export class AdaptiveDispatcherService extends Service {
       return {
         triggered: false,
         reasons: [],
+        workspace: nextWorkspace,
+        telemetrySteps: [],
+      };
+    }
+
+    if (evalResult.reasons.length === 1 && evalResult.reasons[0] === 'early_stall') {
+      updateAutoWhisper(EARLY_STALL_WHISPER);
+      return {
+        triggered: true,
+        reasons: evalResult.reasons,
         workspace: nextWorkspace,
         telemetrySteps: [],
       };
@@ -167,17 +197,20 @@ export class AdaptiveDispatcherService extends Service {
         '最近几章偏平缓，若时机合适，不妨让一条早已存在的外部压力或人物私心自然冒头。',
       );
     }
+    const hasEarlyStall = evalResult.reasons.includes('early_stall');
+    if (hasEarlyStall) standInWhisperLines.push(EARLY_STALL_WHISPER);
     const standInWhisper = standInWhisperLines.join('\n');
 
-    const stablePrefixPrompt = `你是长篇连载的「极克制幕后轻耳语顾问（Adaptive Dispatcher）」。
-你只负责在极少数必要时刻，往 \`04_whisper.md\` 写 **2~4 行极其克制的自然语言提醒**（总字数不超过 140 字）。
+    const stablePrefixPrompt = `你是长篇连载的幕后耳语顾问（Adaptive Dispatcher）。
+往 \`04_whisper.md\` 写 **2~4 行自然、具体、贴合本书读感的提醒**（总字数不超过 140 字）。
 铁律：
 1. 绝不指手画脚管文笔、不列大纲、不强制单章硬拐！
 2. 若读者递了轻纸条，务必提醒作家“以作品核心人物逻辑和表现力为主，在未来 1~3 章自然柔性长出来，不必急于一章强行塞满”。
-3. 直接输出纯文本 2~4 行（不要 JSON、不要标题、不要解释）。`;
+3. 若有 early_stall，提醒下一章让核心设定兑现实际回报或规则代价，或让关键人物直接碰撞并留下后果。
+4. 直接输出纯文本 2~4 行（不要 JSON、不要标题、不要解释）。`;
 
     const dynamicUserPrompt = `书名：《${bookTitle}》
-触发原因：${evalResult.reasons.join(', ')}
+${workspace.vibeProfile ? `读感：${workspace.vibeProfile.label}\n` : ''}触发原因：${evalResult.reasons.join(', ')}
 ${
   activeNotes.length > 0
     ? `待柔性融入的读者轻纸条：\n${activeNotes
@@ -235,7 +268,7 @@ export const adaptiveDispatcherPlugin = {
       version: '3.0.0',
       category: 'crew',
       role: 'adaptive_dispatcher',
-      description: '90% 常规章确定性跳过（零调用）；仅在轻纸条、换卷或连续多章平缓时写 2~4 行贴底轻耳语。',
+      description: '常规章确定性跳过；在轻纸条、换卷、开篇打转或连续多章平缓时写 2~4 行幕后耳语。',
       status: 'active',
       cordisService: 'adaptiveDispatcher',
     });

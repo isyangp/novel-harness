@@ -204,7 +204,7 @@ export const ReaderView: React.FC<Props> = ({
   );
   const branchId = detail.project.activeBranchId;
   const showBookOpening = activeIndex === 0 || detail.chapters.length === 0;
-  const epigraph = detail.project.epigraph || detail.project.prelude?.evocativeQuote;
+  const epigraph = (detail.project.epigraph ?? detail.project.prelude?.evocativeQuote)?.trim();
   const epigraphBanner = (
     <div className="reader-epigraph-banner">
       <h1 className="reader-book-title">{detail.project.title}</h1>

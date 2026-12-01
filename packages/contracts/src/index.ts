@@ -94,7 +94,7 @@ export interface DnaTweakOption {
 }
 
 /**
- * 前台读者可见：极简、克制、零“懂哥点评”（电路板物理隔离 · 前台成品层）
+ * 前台读者可见的扉页信息。引语可留空，措辞随本书读感调整。
  */
 export interface ReaderPrelude {
   displayTitle: string;
@@ -500,11 +500,29 @@ export interface PendingCompactionTask {
   errorMessage?: string;
 }
 
+export type ReadingVibePreset =
+  | 'hot_blooded'
+  | 'playful_witty'
+  | 'sharp_tension'
+  | 'noir_suspense'
+  | 'warm_slice'
+  | 'literary_restraint';
+
+export interface StoryVibeProfile {
+  preset: ReadingVibePreset;
+  label: string;
+  titleStyle: string;
+  openingHookGoal: string;
+  omitEpigraph?: boolean;
+}
+
 export interface StoryWorkspaceSnapshot {
   version: 3;
   soulMd: string;
   /** 专业创作简报：由采风结果转译出的明确要求、偏好优先级、弱推断与可发挥余地 */
   creativeBrief?: string;
+  /** 开书时确定的读感，作为跨章写作前缀的一部分 */
+  vibeProfile?: StoryVibeProfile;
   /** 强来源隔离的合规参考包（由 ./referenceBundle 构建并在采风与开书间透传） */
   referenceBundle?: ReferenceBundle;
   codex: CodexEntry[];
@@ -870,7 +888,7 @@ export interface StoryProject {
   id: string;
   title: string;
   logline: string;
-  /** v3.0 扉页极简留白引语（零懂哥评语） */
+  /** 与本书读感同频的扉页引语，可省略或留空 */
   epigraph?: string;
   /** 用户 Give Anything 原始输入（用于书架溯源） */
   sourceQuery?: string;

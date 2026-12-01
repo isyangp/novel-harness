@@ -1119,13 +1119,15 @@ export class ContextAssemblerService extends Service {
         .map((s) => s.content.trim())
         .join('\n\n');
 
-    // Neutral, zero-wall, cross-chapter BYTE-IDENTICAL stablePrefixPrompt (includes creativeBrief when present)
+    // Keep this prefix book-level so ordinary chapter progression preserves it byte for byte.
     const soulPrefixBody = bySlot('soul_prefix');
+    const vibe = workspace.vibeProfile;
+    const vibeLine = vibe ? `\n读感定调：${vibe.label}（书名与扉页语域：${vibe.titleStyle}）` : '';
     const creativeBriefText = workspace.creativeBrief?.trim() || '';
     const creativeBriefBlock = creativeBriefText
       ? `\n\n【创作简报 · creative_brief】\n${creativeBriefText}`
       : '';
-    const stablePrefixPrompt = `你正在连载长篇中文小说《${bookTitle}》。请顺着故事与人物自然推进，保持属于这部作品自己的语感与呼吸。
+    const stablePrefixPrompt = `你正在连载长篇中文小说《${bookTitle}》。让人物的选择推动故事，写出这部作品自己的声音。${vibeLine}
 需要新配角、新地名、新功法或新物件时，请自然起名并自由发挥，后台助理会自动记入手记防止前后重名或穿帮。
 输出格式：直接输出纯净中文正文（禁止 JSON 或前言后记），第一行写 \`# 第X章 章节标题\`，空一行后一气呵成写出 2200~3000 字完整章节。
 
@@ -1135,10 +1137,26 @@ ${soulPrefixBody}${creativeBriefBlock}`;
     const timelineBody = bySlot('timeline_memory');
     const codexBody = bySlot('codex_active');
     const whisperBody = bySlot('whisper_tail');
+    let openingNudge = '';
+    if (nextChapterNumber === 1) {
+      const openingGoal = vibe ? ` 开场目标：${vibe.openingHookGoal}` : '';
+      if (vibe?.preset === 'literary_restraint') {
+        openingNudge = `第一场戏从具体的生活触感和动作起笔，让情绪暗流浮在一件私人的小事里，留下一个值得追下去的愿望或约定。${openingGoal}`;
+      } else if (vibe?.preset === 'warm_slice') {
+        openingNudge = `第一场戏让本书独有的麻烦闯进一个有生活触感的场景，逼主角做个小选择。用打趣、护短或默契写出情绪暗流，章末留一个想追下去的私人愿望。${openingGoal}`;
+      } else {
+        openingNudge = `开头几百字直接进戏，让本书独有的危机、反常事件或反转逼主角当场选边。${openingGoal}
+让人物带着各自的算盘撞出火花，省掉客气分工和反复观望，章末留下让人想点下一章的钩子。`;
+      }
+    } else if (nextChapterNumber <= 3 && nextChapterNumber >= 2 && vibe?.preset !== 'literary_restraint') {
+      openingNudge = `黄金三章：把本书的核心设定与人物碰撞放在场上，别让跑腿、盘账或反复核实抢走主线。
+让这次选择加码，最迟第三章末兑现一次具体回报或代价，留下一个回不去的新局面。`;
+    }
     const closingLine =
       nextChapterNumber === 1
         ? `现在请直接翻开第 1 章，写下《${bookTitle}》的开篇正文（以 \`# 第1章 标题\` 开头）：`
         : `现在请顺着上文自然续写第 ${nextChapterNumber} 章完整正文（以 \`# 第${nextChapterNumber}章 标题\` 开头）：`;
+    const closingBlock = [openingNudge, closingLine].filter(Boolean).join('\n\n');
 
     // 4a. Compute real remaining reference budget AFTER reserving output (4400) + fixed prompt + target recent prose!
     const useRecentFull =
@@ -1170,7 +1188,7 @@ ${soulPrefixBody}${creativeBriefBlock}`;
       whisperBody.length +
       bySlot('recent_prose').length +
       bySlot('reference_pack').length +
-      closingLine.length +
+      closingBlock.length +
       activeProseHeading.length +
       240;
 
@@ -1229,7 +1247,7 @@ ${soulPrefixBody}${creativeBriefBlock}`;
         (referenceBody ? referenceHeading.length : 0) +
         whisperBody.length +
         bySlot('recent_prose').length +
-        closingLine.length +
+        closingBlock.length +
         activeProseHeading.length +
         160;
       const budgeted = buildBudgetedRecentProse(
@@ -1281,7 +1299,7 @@ ${soulPrefixBody}${creativeBriefBlock}`;
       dynamicSections.push(`=== 04_whisper.md（轻耳语） ===\n${whisperBody}`);
     }
 
-    dynamicSections.push(closingLine);
+    dynamicSections.push(closingBlock);
 
     return {
       stablePrefixPrompt,

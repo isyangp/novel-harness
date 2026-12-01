@@ -535,6 +535,11 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
             <fieldset disabled={busy} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
               {tab === 'soul' && (
                 <div>
+                  {workspace.vibeProfile && (
+                    <div className="codex-item-top">
+                      <span className="tag-subtle accent">{workspace.vibeProfile.label}</span>
+                    </div>
+                  )}
                   <label className="field-label">
                     书魂底色与阅读语域（建议控制在 400 字以内，保持跨章稳定）
                   </label>

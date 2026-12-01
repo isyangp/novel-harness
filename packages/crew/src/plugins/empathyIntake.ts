@@ -10,9 +10,11 @@ import type {
   IntakeQuestion,
   IntakeQuestionAnswer,
   IntakeQuestionKind,
+  ReadingVibePreset,
   ReferenceBundle,
   ReferenceSourceAttribution,
   StepTelemetry,
+  StoryVibeProfile,
   StoryWorkspaceSnapshot,
 } from '@novel-harness/contracts';
 import '@novel-harness/kernel';
@@ -76,6 +78,90 @@ export interface CommitIntakeParams {
 const DEFAULT_ALLOW_SKIP_LABEL = '随缘，直接翻开第一页';
 const DEFAULT_MAX_ROUNDS = 4;
 const VALID_QUESTION_KINDS = new Set<IntakeQuestionKind>(['single', 'multi', 'rank', 'text']);
+const OPENING_BRIEF_HEADING = '【开篇戏剧势能与黄金三章预期】';
+const VIBE_DEFAULTS: Record<ReadingVibePreset, Omit<StoryVibeProfile, 'preset'>> = {
+  hot_blooded: {
+    label: '热血破局',
+    titleStyle: '直白凌厉，亮出主角的反击或破局筹码',
+    openingHookGoal: '让主角在压迫者当众宣布规矩时亮出反击筹码，先夺下一步主动权。',
+  },
+  playful_witty: {
+    label: '调皮机锋',
+    titleStyle: '短促俏皮，用人物反差或一句机锋勾人',
+    openingHookGoal: '让主角和甩不掉的对手当面抢同一份筹码，一句抖机灵把自己也卷进局里。',
+  },
+  sharp_tension: {
+    label: '宿命强拉扯',
+    titleStyle: '锋利醒目，把争权、反制或致命牵连摆上台面',
+    openingHookGoal: '让彼此握着对方软肋的两人在众人面前争一次决定权，谁先松手谁就要付账。',
+  },
+  noir_suspense: {
+    label: '冷峻悬疑',
+    titleStyle: '冷利有钩子，从独有规则或异常事件落笔',
+    openingHookGoal: '让主角撞见一条反常规则当场生效，必须在危险逼近前决定信谁。',
+  },
+  warm_slice: {
+    label: '烟火暗涌',
+    titleStyle: '从市井人情落笔，抓住本书独有的俏皮或锋芒',
+    openingHookGoal: '让一桩街坊间的日常请求打乱主角的盘算，从一句打趣或一次护短露出彼此真正想留住的东西。',
+  },
+  literary_restraint: {
+    label: '文艺留白',
+    titleStyle: '从本书独有的画面或约定中取一个有余韵的书名',
+    openingHookGoal: '让主角在一件贴身的小事里碰到一条尚未说破的约定，并作出泄露内心愿望的选择。',
+  },
+};
+
+const VIBE_CUES: ReadonlyArray<readonly [ReadingVibePreset, RegExp]> = [
+  ['playful_witty', /调皮|俏皮|轻快|带梗|沙雕|喜剧|搞笑|吐槽|机锋拌嘴|欢喜冤家|\b(?:playful|comedy|witty)\b/i],
+  ['sharp_tension', /宿命(?:强)?拉扯|强拉扯|双强|大女主|爱恨|争权|权谋|权力博弈|\b(?:rivals|romantasy)\b/i],
+  ['noir_suspense', /悬疑|惊悚|推理|刑侦|诡谲规则|规则怪谈|诡秘之主|信息差反转|\b(?:noir|suspense|mystery|thriller|horror)\b/i],
+  ['warm_slice', /烟火|市井温情|治愈|温馨|日常流|隐杀|\b(?:cozy|slice[- ]of[- ]life)\b/i],
+  ['hot_blooded', /热血|爽文|爽感|逆袭|玄幻|修仙|修真|逆天邪神|金手指|升级流|\b(?:progression fantasy|hot[- ]blooded)\b/i],
+];
+
+function isReadingVibePreset(value: string): value is ReadingVibePreset {
+  return Object.hasOwn(VIBE_DEFAULTS, value);
+}
+
+function inferReadingVibe(
+  readerSignals: string[],
+  ...storyFields: string[]
+): ReadingVibePreset {
+  const preferences = readerSignals.map((text) =>
+    text.replace(/(?:不要|不想要|不想看|别写|拒绝)[^，。；！、\n」]*/g, ''));
+  // Older model prose often contains generic “克制” or “留白”. Require a reader signal for this preset.
+  const literaryCue = /文艺留白|文艺慢热|慢热文艺|文艺(?:且|、|[， ]).{0,5}(?:慢热|留白)|\bliterary\s+slow[- ]burn\b/i;
+  for (const text of preferences) {
+    if (isReadingVibePreset(text)) return text;
+    if (literaryCue.test(text)) return 'literary_restraint';
+    const preset = VIBE_CUES.find(([, cue]) => cue.test(text))?.[0];
+    if (preset) return preset;
+  }
+  for (const text of storyFields) {
+    const preset = VIBE_CUES.find(([, cue]) => cue.test(text))?.[0];
+    if (preset) return preset;
+  }
+  return 'hot_blooded';
+}
+
+function normalizeVibeProfile(raw: unknown, inferPreset: () => ReadingVibePreset): StoryVibeProfile {
+  const value = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+  const modelPreset = typeof value.preset === 'string' ? value.preset.trim() : '';
+  const preset = isReadingVibePreset(modelPreset) ? modelPreset : inferPreset();
+  const defaults = VIBE_DEFAULTS[preset];
+  const clean = (field: string, limit: number) =>
+    typeof value[field] === 'string' ? value[field].trim().replace(/\s+/g, ' ').slice(0, limit) : '';
+  return {
+    preset,
+    label: clean('label', 40) || defaults.label,
+    titleStyle: clean('titleStyle', 120) || defaults.titleStyle,
+    openingHookGoal: clean('openingHookGoal', 200) || defaults.openingHookGoal,
+    ...(typeof value.omitEpigraph === 'boolean' ? { omitEpigraph: value.omitEpigraph } : {}),
+  };
+}
 
 export function throwIfIntakeAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
@@ -383,7 +469,7 @@ function formatReferenceBundleForPrompt(
   mode: 'intake' | 'commit',
 ): string {
   if (!bundle) {
-    return '（未获取到外部参考包；若无法确信作品身份，请保持诚实并在采风中向读者核对，绝不编造。）';
+    return '（未获取到外部参考包。按读者已给出的戏剧前提推进，未核实的原著细节不得编造。）';
   }
 
   const sections: string[] = [];
@@ -403,7 +489,7 @@ function formatReferenceBundleForPrompt(
     );
   } else {
     sections.push(
-      '【书目核验状态】本次未检索到可核实的公开书目记录（离线、隐私保护跳过或小众/原创输入）；如存在作品/题材歧义，请诚实追问，绝不臆造原著剧情或台词。',
+      '【书目核验状态】本次未检索到可核实的公开书目记录（离线、隐私保护跳过或小众/原创输入）。读者已给出明确戏剧前提时按其方向推进。只核对会改变第一章写法的实际分岔，绝不臆造原著剧情或台词。',
     );
   }
 
@@ -526,7 +612,7 @@ function normalizePromptStep(
           typeof rq.targetDimension === 'string' && rq.targetDimension.trim()
             ? rq.targetDimension.trim()
             : undefined,
-        isDisambiguation: Boolean(rq.isDisambiguation) || undefined,
+        isDisambiguation: rq.isDisambiguation === true || undefined,
         allowCustomNote:
           typeof rq.allowCustomNote === 'boolean' ? rq.allowCustomNote : kind !== 'text',
         maxSelections,
@@ -606,53 +692,37 @@ interface StandInTurnPlan {
 
 function detectStandInAmbiguity(
   query: string,
-  bundle?: ReferenceBundle,
-): { ambiguous: boolean; kind: 'banana_author' | 'squid_author' | 'unverified' | 'none'; note?: string } {
+): { ambiguous: boolean; kind: 'banana_author' | 'squid_author' | 'direction_fork' | 'none'; note?: string; directions?: string[] } {
   const q = query.trim();
-  const hasYinsha = /隐杀|顾家明/.test(q);
-  const hasZhuixu = /赘婿|宁毅/.test(q);
-  const hasNitian = /逆天邪神|火星引力|茉莉/.test(q);
-  const hasGuimi = /诡秘之主|克莱恩|灰雾/.test(q);
-  const hasCatalogMeta = (bundle?.items ?? []).some((item) => isCatalogMetaItem(item));
-  const hasDirectPdOrLicensed = (bundle?.items ?? []).some(
-    (item) =>
-      item.kind === REFERENCE_ITEM_KINDS.PUBLIC_DOMAIN_EXCERPT ||
-      item.kind === REFERENCE_ITEM_KINDS.LICENSED_EXCERPT ||
-      item.kind === REFERENCE_ITEM_KINDS.USER_EXCERPT,
-  );
-  // Short/unclear title or explicit genre clash cues
-  const looksLikeUnknownTitleOrClash =
-    /《[^》]+》/.test(q) ||
-    (/混搭|还是|或者|\/|vs/i.test(q) && q.length >= 4) ||
-    (q.length <= 6 && !/药铺|雪|雨|夜|灯|江湖|玄幻|都市|科幻|悬疑|权谋|修仙/.test(q));
+  const authorOnly = q
+    .replace(/^(?:我想看|想看|想读|来本|来点)/, '')
+    .replace(/(?:的(?:书|作品|风格))?[。！!？?]*$/, '')
+    .trim();
+  const directions = q.replace(/^(?:想看|想读)/, '').replace(/[？?]$/, '')
+    .split(/\s*(?:还是|或者|\/|\bvs\b)\s*/i);
+  const undecidedDirections = directions.length === 2 && directions[0] !== directions[1] &&
+    directions.every((direction) => /^(?:《[^》]+》|玄幻|江湖|修仙|悬疑|科幻|权谋|都市|烟火|喜剧)$/.test(direction));
 
-  if (/愤怒的香蕉|香蕉/.test(q) && !hasYinsha && !hasZhuixu) {
+  if (/^(?:愤怒的)?香蕉$/.test(authorOnly)) {
     return {
       ambiguous: true,
       kind: 'banana_author',
       note: '「愤怒的香蕉」旗下作品气质差异很大：《隐杀》偏都市日常烟火与退路，《赘婿》偏历史商战与家国权谋，先对齐你想走的哪一脉。',
     };
   }
-  if (/爱潜水的乌贼|乌贼/.test(q) && !hasGuimi && !/奥术神座|一世之尊|长夜余火/.test(q)) {
+  if (/^(?:爱潜水的)?乌贼$/.test(authorOnly)) {
     return {
       ambiguous: true,
       kind: 'squid_author',
       note: '「爱潜水的乌贼」跨越西幻神秘学、东方武侠与废土多个赛道，不确定你心里想的是哪一种质地，先确认主航道。',
     };
   }
-  if (
-    !hasNitian &&
-    !hasYinsha &&
-    !hasZhuixu &&
-    !hasGuimi &&
-    !hasCatalogMeta &&
-    !hasDirectPdOrLicensed &&
-    looksLikeUnknownTitleOrClash
-  ) {
+  if (undecidedDirections) {
     return {
       ambiguous: true,
-      kind: 'unverified',
-      note: '当前未检索到这部分灵感的确切公开书目记录，我不会臆造原著设定——先通过两道小问题对齐你想读的题材与气口。',
+      kind: 'direction_fork',
+      directions,
+      note: '这几个方向会让第一章发生不同的事，先挑你最想看到的开局。',
     };
   }
   return { ambiguous: false, kind: 'none' };
@@ -660,14 +730,13 @@ function detectStandInAmbiguity(
 
 function buildStandInStartTurn(
   query: string,
-  bundle: ReferenceBundle,
   userExcerpt?: string,
 ): StandInTurnPlan {
   const q = query.trim();
   const hasExcerpt = Boolean(userExcerpt && userExcerpt.trim().length >= 80);
-  const ambiguity = detectStandInAmbiguity(q, bundle);
+  const ambiguity = detectStandInAmbiguity(q);
 
-  // 1. Ambiguous author / unverified seed -> honest disambiguation + merged independent question
+  // 1. An ambiguous author or explicit direction fork changes the first scene.
   if (ambiguity.ambiguous) {
     if (ambiguity.kind === 'banana_author') {
       const q1: IntakeQuestion = {
@@ -702,7 +771,7 @@ function buildStandInStartTurn(
       const q2: IntakeQuestion = {
         id: 'q_1_focus',
         kind: 'multi',
-        prompt: '前五章里，你最希望先尝到哪两样东西？（可多选，最多 2 项）',
+        prompt: '开头三章，你最想先看到哪两种对手戏或回报？（可多选，最多 2 项）',
         targetDimension: '开篇核心兑现点',
         maxSelections: 2,
         allowCustomNote: false,
@@ -754,12 +823,15 @@ function buildStandInStartTurn(
       prompt:
         ambiguity.kind === 'squid_author'
           ? '这位作者写过神秘学、武侠与废土多个方向，你这次更想走哪一类舞台？'
-          : `关于「${q.slice(0, 20)}」，暂无确切公开书目记录，先确认你心里更贴近哪种故事质地？`,
+          : `关于「${q.slice(0, 20)}」，你更想让第一章从哪一种局面起手？`,
       helperText: '如实核对方向，不凭空编造未核实的原著设定',
       targetDimension: '题材与舞台确认',
       isDisambiguation: true,
       allowCustomNote: true,
-      options: [
+      options: ambiguity.directions?.map((direction, idx) => ({
+        id: `opt_direction_${idx + 1}`,
+        excerpt: `让第一场戏走${direction}方向`,
+      })) ?? [
         {
           id: 'opt_1a',
           label: '神秘诡谲 · 抽丝剥茧',
@@ -774,7 +846,7 @@ function buildStandInStartTurn(
         },
         {
           id: 'opt_1c',
-          label: '克制烟火 · 人物拉扯',
+          label: '市井烟火 · 人物拉扯',
           excerpt: '先把日常呼吸与活人脾气写透，让暗流和宿命在细水长流里慢慢浮出水面。',
           caption: '细腻写人 + 绵长后劲',
         },
@@ -804,7 +876,7 @@ function buildStandInStartTurn(
         questionKind: 'group',
         questions: [q1, q2],
         recognitionNote: ambiguity.note,
-        rationale: '未核实/多义输入，诚实追问舞台并允许直述硬边界',
+        rationale: '确认会改变第一场戏的方向并允许直述硬边界',
       },
     };
   }
@@ -839,9 +911,9 @@ function buildStandInStartTurn(
     const q2: IntakeQuestion = {
       id: 'q_1_note',
       kind: 'text',
-      prompt: '参考片段之外，对新书的主角处境或绝对雷点还有什么明确要求？',
-      targetDimension: '显式要求与创作余地',
-      placeholder: '可不填；留白处会交给故事自然长出意外惊喜',
+      prompt: '翻开第一章，你最想看主角当场撞上哪件事？也可以补一句雷点。',
+      targetDimension: '第一场戏与显式要求',
+      placeholder: '例如：追债人找上门，偏偏来救场的是最不想见的人',
       options: [],
     };
     return {
@@ -866,8 +938,8 @@ function buildStandInStartTurn(
     const q1: IntakeQuestion = {
       id: 'q_1_hook',
       kind: 'single',
-      prompt: '合上书很久以后，哪一幕最容易在夜里忽然浮出来？',
-      targetDimension: '核心情绪共鸣点',
+      prompt: '翻开第一章，你最想先看到哪一记反击或哪一种牵扯？',
+      targetDimension: '第一场戏与核心兑现点',
       allowCustomNote: true,
       options: [
         {
@@ -894,8 +966,8 @@ function buildStandInStartTurn(
     const q2: IntakeQuestion = {
       id: 'q_1_traits',
       kind: 'multi',
-      prompt: '开篇前五章的阅读体感，你更想叠加哪几样？（最多选 2 项）',
-      targetDimension: '开篇节奏与语域',
+      prompt: '头三章你更想读得痛快、俏皮，还是紧张？（最多选 2 项）',
+      targetDimension: '读感气口',
       maxSelections: 2,
       allowCustomNote: false,
       options: [
@@ -990,39 +1062,24 @@ function buildStandInStartTurn(
 
   // 5. General high-clarity inspiration
   const q1: IntakeQuestion = {
-    id: 'q_1_hook',
+    id: 'q_1_vibe',
     kind: 'single',
-    prompt: '想起这份灵感时，最先留在你心里的，是哪一种瞬间？',
-    targetDimension: '叙事入口与情绪温度',
+    prompt: '这本书读起来，你想要哪一种气口？',
+    targetDimension: '读感气口',
     allowCustomNote: true,
-    options: [
-      {
-        id: 'opt_1a',
-        label: '山雨前的灯火',
-        excerpt: '山雨还没落透，屋里炉火尚温，明知前路难走，还是有人替你多留了一盏灯。',
-      },
-      {
-        id: 'opt_1b',
-        label: '撬开强者铁律',
-        excerpt: '全天下都按强者的规矩办事，偏偏有个不起眼的人不肯低头，硬生生撬开了一道缝。',
-      },
-      {
-        id: 'opt_1c',
-        label: '藏锋与暗流',
-        excerpt: '谁都有没说出口的旧事，话只说三分，剩下的全在风雪和眼神里。',
-      },
-    ],
+    options: Object.entries(VIBE_DEFAULTS).map(([preset, vibe]) => ({
+      id: `opt_vibe_${preset}`,
+      label: vibe.label,
+      excerpt: vibe.openingHookGoal,
+    })),
   };
   const q2: IntakeQuestion = {
-    id: 'q_1_rank',
-    kind: 'rank',
-    prompt: '开篇更希望优先保住哪一种体验？（点击按 1→3 排序）',
-    targetDimension: '开篇体验排序',
-    options: [
-      { id: 'opt_g_fast', label: '高密度推进与钩子', excerpt: '开局就见矛盾与行动，少拖沓' },
-      { id: 'opt_g_char', label: '鲜活人物与对手戏', excerpt: '先立住活人脾气和关系张力' },
-      { id: 'opt_g_world', label: '独特世界秩序感', excerpt: '把规则、风物与未知感立起来' },
-    ],
+    id: 'q_1_opening',
+    kind: 'text',
+    prompt: '第一场戏里，你想让谁跟谁当面撞上，或者让主角当场碰到什么麻烦？',
+    targetDimension: '第一场戏与核心兑现点',
+    placeholder: '例如：当众被赶出师门时，偏偏只有他能救这座山',
+    options: [],
   };
   return {
     readyToCommit: false,
@@ -1034,7 +1091,7 @@ function buildStandInStartTurn(
       allowSkipLabel: DEFAULT_ALLOW_SKIP_LABEL,
       questionKind: 'group',
       questions: [q1, q2],
-      rationale: '第一轮同步定情绪入口与体验优先级',
+      rationale: '第一轮对齐读感气口与第一场戏',
     },
   };
 }
@@ -1136,7 +1193,7 @@ function buildStandInNextTurn(session: EmpathyIntakeSession): StandInTurnPlan {
   const qRank: IntakeQuestion = {
     id: 'q_2_rank',
     kind: 'rank',
-    prompt: '最后校准一下主次：下面三项在这本书里，你希望按什么顺序排优先级？',
+    prompt: '头三章里，下面哪样最该先兑现？请按优先级排序。',
     helperText: '排在前面的会成为主笔优先兑现的重心，未强调的留作自然生长空间',
     targetDimension: '核心偏好优先级排序',
     options: [
@@ -1148,7 +1205,7 @@ function buildStandInNextTurn(session: EmpathyIntakeSession): StandInTurnPlan {
   const qText: IntakeQuestion = {
     id: 'q_2_text',
     kind: 'text',
-    prompt: '还有没有一条明确底线或特别想写的点子？（可留空，留白越从容惊喜越多）',
+    prompt: '还有没有一条明确底线或特别想看的对手戏？（可留空）',
     targetDimension: '显式要求与创作余地',
     placeholder: '例如：“开篇前两章一定要出现明确的修炼/能力体系”“别写降智反派”…',
     options: [],
@@ -1168,10 +1225,26 @@ function buildStandInNextTurn(session: EmpathyIntakeSession): StandInTurnPlan {
   };
 }
 
+function buildOpeningBrief(vibe: StoryVibeProfile): string {
+  const firstScene = vibe.preset === 'literary_restraint' || vibe.preset === 'warm_slice'
+    ? '开头几百字从贴身的动作和感官细节起笔，让一件只属于本书的事碰到主角的隐秘愿望，逼出一个有分量的小选择。'
+    : '开头几百字就让本书独有的冲突、规则或异常砸到主角眼前，逼出一个当场的选择。前情穿插在行动里，直接略过与这一局无关的跑腿、盘账和修设备。';
+  const payoff = vibe.preset === 'literary_restraint'
+    ? '沿着具体动作与情感暗流兑现一次小回报，让第三章末人物的愿望、承诺或相处方式有看得见的变化，节奏保留读者选定的慢热。'
+    : '前三章让本书的核心设定真正下场，给一次可见的回报或代价。第三章末改变局面或谁说了算，别让人物反复等待核实。';
+  const craft = vibe.preset === 'literary_restraint'
+    ? '让伏笔从生活细节和人物选择里长出来。'
+    : '当场危机、反差筹码、以小博大、代价当场收账、章末强钩子都可以大胆用，靠具体人物选择和真实因果写出新鲜劲。';
+  return `${OPENING_BRIEF_HEADING}
+- 第一场戏：${vibe.openingHookGoal}${firstScene}
+- 对手戏：让关键人物各自带着要办成的事进场，亮明彼此为什么甩不掉对方、为什么无法同时如愿。用动作、话锋或护短撞出关系，省掉礼貌分工。
+- 黄金三章：${payoff}${craft}`;
+}
+
 function synthesizeCreativeBrief(params: {
   sourceQuery: string;
   worldStage: string;
-  soulMd: string;
+  vibeProfile: StoryVibeProfile;
   choiceDescriptions: string[];
   referenceBundle: ReferenceBundle;
   referenceSources: ReferenceSourceAttribution[];
@@ -1180,6 +1253,7 @@ function synthesizeCreativeBrief(params: {
   const {
     sourceQuery,
     worldStage,
+    vibeProfile,
     choiceDescriptions,
     referenceBundle,
     referenceSources,
@@ -1207,27 +1281,28 @@ function synthesizeCreativeBrief(params: {
 
   const parts: string[] = [
     `【灵感火种与题材】原始输入：「${sourceQuery}」｜主舞台：${worldStage}`,
-    `【明确要求（硬边界，高优先级遵守）】\n${
+    `【明确要求】\n${
       explicitLines.length > 0
         ? explicitLines.map((l) => `- ${l}`).join('\n')
         : '- 读者未设额外硬性限制，以故事真实因果与角色逻辑为先。'
     }`,
-    `【核心偏好与优先级（服务叙事表现力，不机械僵化）】\n${
+    `【核心偏好与优先级】\n${
       preferenceLines.length > 0
         ? preferenceLines.map((l) => `- ${l}`).join('\n')
         : hasExplicitSkip
           ? '- 读者选择随缘直开，按灵感本身最自然的阅读语域与张力自由舒展。'
           : '- 围绕原始灵感所隐含的情绪节奏与核心冲突自然推进。'
     }`,
-    `【弱推断与语域风向（可随正文生长自然调整，严禁升格为死规）】\n- 依据题材与读者反馈校准语言门槛：该直白爽利处绝不端文学腔，该沉静留白处绝不堆砌廉价套话。\n- 避免死贴输入里的字面词汇做机械近义词扩写，人物、地名与矛盾需拥有独立血肉。`,
-    `【可发挥余地与反预期空间（主动留白区）】\n- 除上述明确要求外，人物命运起伏、新配角真名与性格、阶段性反转与延迟满足均交由创作者自由发挥。\n- 允许在契合人物逻辑的前提下制造超出读者预期的惊喜或局部逆向节奏，绝不写成机械仿写清单。`,
-    `【参考来源与使用边界】\n- 当前参考来源：${sourceSummary}\n- 边界纪律：${
+    `【弱推断与语域风向】\n- 当前读感为「${vibeProfile.label}」。语言强度跟着人物、对手戏和场景走，弱推断可随正文调整。\n- 故事长出自己的名字、地名和矛盾。`,
+    `【可发挥余地与反预期空间】\n- 人物命运、新配角、势力与伏笔走向可自由发挥。反转须有前因，情绪回报落到人物的实际选择上。`,
+    `【参考出处边界】\n- 当前参考来源：${sourceSummary}\n- 边界纪律：${
       hasProseRef
         ? '用户自贴/合规参考文本仅用于感受句式呼吸、对话质感与情绪密度，严禁复刻原著人名、地名与具体桥段。'
         : !hasCatalogRef
           ? '原始输入未核实到公开书目，严禁虚构任何“原著设定/经典台词”，全篇按原创世界自然展开。'
           : '书目信息仅作身份消歧与题材语域参照，不复刻既有作品人物与情节。'
     }`,
+    buildOpeningBrief(vibeProfile),
   ];
 
   return parts.join('\n\n');
@@ -1237,11 +1312,15 @@ function buildStandInCommit(params: {
   query: string;
   choices: EmpathyIntakeChoice[];
   choiceDescriptions: string[];
+  readerVibeSignals: string[];
+  readerOpening?: string;
   referenceBundle: ReferenceBundle;
   referenceSources: ReferenceSourceAttribution[];
   skipAll?: boolean;
 }): CommittedIntakePayload {
-  const { query, choices, choiceDescriptions, referenceBundle, referenceSources, skipAll } = params;
+  const {
+    query, choices, choiceDescriptions, readerVibeSignals, readerOpening, referenceBundle, referenceSources, skipAll,
+  } = params;
   const clean = query.trim().replace(/[《》]/g, '') || '长夜灯火';
   const serializedChoices = JSON.stringify(choices);
   const isZhuixu =
@@ -1251,7 +1330,7 @@ function buildStandInCommit(params: {
     !isZhuixu &&
     (/隐杀|顾家明/.test(clean) ||
       serializedChoices.includes('opt_disamb_yinsha') ||
-      (/愤怒的香蕉|香蕉/.test(clean) && !serializedChoices.includes('opt_disamb_blend')));
+      ((/愤怒的香蕉/.test(clean) || clean === '香蕉') && !serializedChoices.includes('opt_disamb_blend')));
 
   const choiceSummary =
     choiceDescriptions.length > 0
@@ -1265,254 +1344,128 @@ function buildStandInCommit(params: {
           .filter(Boolean)
           .join('、');
 
-  if (isZhuixu) {
-    const soulMd = `这是一部历史商战与家国权谋交织的原创长篇连载。阅读语域克制从容、市井气与庙堂算计并存，人物对话机锋自然、绝不端着念台词。
-主角顾清河原是精于算账与识人的外姓幕僚，被迫入赘临安城江氏布行，从一桩看似不起眼的绸缎坏账与盐引暗潮起步，逐步卷入江南士绅与北境战局的棋局。
-创作分寸：采风取向（${choiceSummary || '布局博弈与鲜活群像'}）作为方向偏好而非僵硬纲领，保留独立原创、留白与反预期破局空间。`;
+  const worldStage = isZhuixu ? '历史权谋' : isNitian ? '东方玄幻' : isYinsha ? '都市烟火' : '原创长篇';
+  const vibeProfile = normalizeVibeProfile(undefined, () => inferReadingVibe(readerVibeSignals, worldStage));
+  if (readerOpening) vibeProfile.openingHookGoal = readerOpening;
+  if (vibeProfile.preset === 'playful_witty') vibeProfile.omitEpigraph = true;
+
+  function finish(
+    bookTitle: string,
+    epigraph: string,
+    soulMd: string,
+    initialCodex: Array<Pick<CodexEntry, 'category' | 'title' | 'aliases' | 'summary'>>,
+  ): CommittedIntakePayload {
+    const tunedSoul = `${soulMd}\n读感：${vibeProfile.label}。让人物在行动里露出脾气，让每次得手或让步改变下一场戏。${choiceSummary ? `\n采风偏好：${choiceSummary}。` : ''}`;
     const creativeBrief = synthesizeCreativeBrief({
       sourceQuery: clean,
-      worldStage: '历史权谋',
-      soulMd,
+      worldStage,
+      vibeProfile,
       choiceDescriptions,
       referenceBundle,
       referenceSources,
       hasExplicitSkip: Boolean(skipAll && choiceDescriptions.length === 0),
     });
     return {
-      bookTitle: '临安算局',
-      epigraph: '棋盘还没摆满的时候，最不起眼的那枚闲子，往往先算清了整座城的账。',
-      worldStage: '历史权谋',
+      bookTitle,
+      epigraph: vibeProfile.omitEpigraph ? '' : epigraph,
+      worldStage,
       creativeBrief,
       referenceBundle,
       referenceSources,
       telemetrySteps: [],
       workspace: {
         version: 3,
-        soulMd,
+        soulMd: tunedSoul,
         creativeBrief,
+        vibeProfile,
         referenceBundle,
-        codex: [
-          {
-            id: 'codex_lead',
-            category: 'character',
-            title: '顾清河',
-            aliases: ['顾先生', '清河'],
-            summary: '入赘临安江氏布行的年轻账房与谋士，平日懒散爱喝茶、极懂人情冷暖，动真格时落子极冷极准。',
-            alwaysActive: true,
-            status: 'active',
-            introducedChapter: 0,
-            lastMentionedChapter: 0,
-          },
-          {
-            id: 'codex_bond',
-            category: 'character',
-            title: '江明檀',
-            aliases: ['明檀', '江东家'],
-            summary: '江氏布行年轻当家，外表沉静周全、骨子里极有主见与担当，正独自扛着家族内外夹击。',
-            alwaysActive: true,
-            status: 'active',
-            introducedChapter: 0,
-            lastMentionedChapter: 0,
-          },
-        ],
-        volumeMilestonesMd: '',
-        recentSummaries: [],
-        whisperMd: '',
-        pendingReaderNotes: [],
-      },
-    };
-  }
-
-  if (isNitian) {
-    const soulMd = `这是一部东方玄幻长篇连载。阅读语域偏向通俗畅快、情绪大开大合、推进利落，不刻意端文学腔。
-故事从边城药铺的残脉少年林砚与寄宿在裂纹铜玦里的赤衣残魂昭离起手，外头是九曜星庭与附庸宗门层层压顶的六境玄道秩序。
-人物要写得鲜活有血性：少年平时懒散嘴硬、市井气足，一旦踩过护短底线便敢以命相搏；残魂毒舌傲气却极其护短。
-创作分寸：以上共情取向（${choiceSummary || '护短热血与逆命破局'}）仅为克制风向参考，绝非仿写纲领；请展开完全独立原创的故事脉络，自然起名登场新配角与势力，并在合适处留出超出读者预期的惊喜或延迟满足。`;
-    const creativeBrief = synthesizeCreativeBrief({
-      sourceQuery: clean,
-      worldStage: '东方玄幻',
-      soulMd,
-      choiceDescriptions,
-      referenceBundle,
-      referenceSources,
-      hasExplicitSkip: Boolean(skipAll && choiceDescriptions.length === 0),
-    });
-    return {
-      bookTitle: '烬星行',
-      epigraph: '星火燃尽之前，总要有人先替你把这片天掀开一角。',
-      worldStage: '东方玄幻',
-      creativeBrief,
-      referenceBundle,
-      referenceSources,
-      telemetrySteps: [],
-      workspace: {
-        version: 3,
-        soulMd,
-        creativeBrief,
-        referenceBundle,
-        codex: [
-          {
-            id: 'codex_lead',
-            category: 'character',
-            title: '林砚',
-            aliases: ['小砚', '药铺小子'],
-            summary:
-              '青岚州陨星镇济苦药坊学徒，玄脉早年被废，生性嘴硬护短、市井机灵，胸口贴身藏着一枚裂纹铜玦。当前实力：开脉残缺态。',
-            alwaysActive: true,
-            status: 'active',
-            introducedChapter: 0,
-            lastMentionedChapter: 0,
-          },
-          {
-            id: 'codex_bond',
-            category: 'character',
-            title: '昭离',
-            aliases: ['红衣残魂', '赤衣少女'],
-            summary:
-              '寄身裂纹铜玦中的上界坠落残魂，毒舌孤傲却护短极深，身负劫毒，每次强行借力都会折损残魂寿数。',
-            alwaysActive: true,
-            status: 'active',
-            introducedChapter: 0,
-            lastMentionedChapter: 0,
-          },
-          {
-            id: 'codex_world',
-            category: 'world_power',
-            title: '六境玄道与九曜巡星司',
-            aliases: ['开脉', '凝玄', '融灵', '天罡', '巡星司'],
-            summary:
-              '武道分六境：开脉、凝玄、融灵、天罡、渡星、星主，境界压制分明。上界九曜星庭通过下界巡星司与附庸宗门定期抽税验脉。',
-            alwaysActive: false,
-            status: 'active',
-            introducedChapter: 0,
-            lastMentionedChapter: 0,
-          },
-        ],
-        volumeMilestonesMd: '',
-        recentSummaries: [],
-        whisperMd: '',
-        pendingReaderNotes: [],
-      },
-    };
-  }
-
-  if (isYinsha) {
-    const soulMd = `这是一部都市烟火与暗世界暗流交织的长篇连载。阅读语域偏向克制、细腻、接地气，有生活呼吸感与绵长后劲，不急着强行打脸反转。
-主角周沉曾是地下世界顶尖的清道夫，如今隐在江城老街开一间不起眼的推拿理疗小馆，只想和身边几个普通人安稳过日子；可旧世界的清算与债不会轻易放过他。
-创作分寸：以上共情取向（${choiceSummary || '烟火克制与温柔退路'}）仅为克制风向参考，绝非仿写纲领；请展开完全独立原创的故事、人物与日常细节，并在合适处留出超出预期的情感转折。`;
-    const creativeBrief = synthesizeCreativeBrief({
-      sourceQuery: clean,
-      worldStage: '都市烟火',
-      soulMd,
-      choiceDescriptions,
-      referenceBundle,
-      referenceSources,
-      hasExplicitSkip: Boolean(skipAll && choiceDescriptions.length === 0),
-    });
-    return {
-      bookTitle: '旧街诊所与夏末风',
-      epigraph: '提过最冷的刀，才最舍不得傍晚菜市里那一点热气。',
-      worldStage: '都市烟火',
-      creativeBrief,
-      referenceBundle,
-      referenceSources,
-      telemetrySteps: [],
-      workspace: {
-        version: 3,
-        soulMd,
-        creativeBrief,
-        referenceBundle,
-        codex: [
-          {
-            id: 'codex_lead',
-            category: 'character',
-            title: '周沉',
-            aliases: ['周师傅', '阿沉'],
-            summary:
-              '江城南巷理疗馆老板，前地下世界清道夫，习惯早起买菜、说话平淡随和，唯独在旧债逼近身边人时会露出极冷的杀伐决断。',
-            alwaysActive: true,
-            status: 'active',
-            introducedChapter: 0,
-            lastMentionedChapter: 0,
-          },
-          {
-            id: 'codex_bond',
-            category: 'character',
-            title: '许知宁',
-            aliases: ['知宁', '许老师'],
-            summary:
-              '隔壁琴行教钢琴的年轻姑娘，温和倔强，常在傍晚顺路来小馆蹭一碗汤，隐约察觉周沉身上的旧伤却从不追问。',
-            alwaysActive: true,
-            status: 'active',
-            introducedChapter: 0,
-            lastMentionedChapter: 0,
-          },
-        ],
-        volumeMilestonesMd: '',
-        recentSummaries: [],
-        whisperMd: '',
-        pendingReaderNotes: [],
-      },
-    };
-  }
-
-  const soulMd = `这是一部围绕「${clean}」精神气韵展开的全新原创长篇连载。阅读语域自然流畅、贴合题材本身，让人物和剧情顺着真实因果生长。
-创作分寸：采风捕捉到的偏好（${choiceSummary || '自由舒展'}）仅为克制参考而非仿写清单；请构筑全新原创人物、地名与秩序，自由起名登场新角色，保留反预期惊喜。`;
-  const creativeBrief = synthesizeCreativeBrief({
-    sourceQuery: clean,
-    worldStage: '原创长篇',
-    soulMd,
-    choiceDescriptions,
-    referenceBundle,
-    referenceSources,
-    hasExplicitSkip: Boolean(skipAll && choiceDescriptions.length === 0),
-  });
-  return {
-    bookTitle: `${clean.slice(0, 10)} · 新篇`,
-    epigraph: '山雨还没落透，这一局的人，已经站在了各自退无可退的地方。',
-    worldStage: '原创长篇',
-    creativeBrief,
-    referenceBundle,
-    referenceSources,
-    telemetrySteps: [],
-    workspace: {
-      version: 3,
-      soulMd,
-      creativeBrief,
-      referenceBundle,
-      codex: [
-        {
-          id: 'codex_lead',
-          category: 'character',
-          title: '沈砚',
-          aliases: ['阿砚'],
-          summary: '身处低谷却不肯折腰的年轻主角，带着一桩未了旧事步入风波中心。',
-          alwaysActive: true,
+        codex: initialCodex.map((entry, index) => ({
+          ...entry,
+          id: ['codex_lead', 'codex_bond', 'codex_world'][index]!,
+          alwaysActive: entry.category === 'character',
           status: 'active',
           introducedChapter: 0,
           lastMentionedChapter: 0,
-        },
+        })),
+        volumeMilestonesMd: '',
+        recentSummaries: [],
+        whisperMd: '',
+        pendingReaderNotes: [],
+      },
+    };
+  }
+
+  if (isZhuixu) {
+    vibeProfile.openingHookGoal = readerOpening ?? '在江氏布行被当众封门时，顾清河拿一张已经卖掉的盐引反押债主，逼江明檀决定要不要用自己的印担保。';
+    return finish(
+      '临安算局',
+      '封的是江家的门，盐引上盖的却是你们的印。',
+      '债主堵住临安江氏布行，当着伙计的面限江明檀日落前交出铺印。她缺现银，却握着一队明早就要出城的货船。入赘的账房顾清河认出债主带来的封条与一张倒卖的盐引出于同一只手，他能当众揭穿，前提是江明檀让他用她的印反押这笔债。顾清河想借这个机会拿回过问商路的权，江明檀肯赌货船，却绝不肯赌掉整家铺子。盐引一盖印就进官册，两个人来不及商量好输赢，先得在门口拦住封铺的人。',
+      [
+        { category: 'character', title: '顾清河', aliases: ['顾先生', '清河'], summary: '盐引能撬开封铺的死局，他要江明檀当众交印才有资格出手。账簿见不得官，他得在没人翻到自己的旧师门前把筹码换出去。' },
+        { category: 'character', title: '江明檀', aliases: ['明檀', '江东家'], summary: '要在日落前保住布行和伙计的生计，肯押一队货船，却不给顾清河独拿铺印的机会。她能签下担保，也有办法让出主意的人先赔。' },
       ],
-      volumeMilestonesMd: '',
-      recentSummaries: [],
-      whisperMd: '',
-      pendingReaderNotes: [],
-    },
+    );
+  }
+
+  if (isNitian) {
+    vibeProfile.openingHookGoal = readerOpening ?? '巡星司要当街抽走药坊的救命药，林砚借铜玦烧掉自己的余脉，把验脉刑反打回执事身上。';
+    return finish(
+      '废脉也敢掀星庭',
+      '你要验我的脉？行，先松开药坊的人。',
+      '九曜巡星司堵在济苦药坊门口，说凑不齐验脉税就拖走守柜的师父，连柜里要救命的药一起没收。林砚身上只剩一截废脉，袖里那枚裂纹铜玦偏能让刑具的玄力掉头。住在铜玦里的昭离开口就骂他找死：他用一次，她就折一截寿。他要救柜台后的人，她要他留着命替自己杀回星庭，谁也拦不住谁。林砚当着围观街坊把手按进验脉钳，逼掌刑执事先接自己下的重手。药坊保不保得住，就看这笔账当街算到谁头上。',
+      [
+        { category: 'character', title: '林砚', aliases: ['小砚', '药铺小子'], summary: '济苦药坊的废脉学徒，宁可烧掉最后一截玄脉也要拦下巡星司。昭离要他等下一次机会，他怕等完这一次就没人可救。' },
+        { category: 'character', title: '昭离', aliases: ['红衣残魂', '赤衣少女'], summary: '藏在裂纹铜玦里的上界残魂，急着保住林砚去星庭翻案。每次替他反导玄力都损一截魂寿，她最怕他发现铜玦还能烧掉她最后一口气。' },
+        { category: 'world_power', title: '六境玄道与九曜巡星司', aliases: ['开脉', '凝玄', '融灵', '天罡', '巡星司'], summary: '巡星司靠验脉钳抽玄力抵税，达不到开脉就扣货抓人。铜玦能把钳中玄力反导给执事，借力者当场烧一截经脉或魂寿。' },
+      ],
+    );
+  }
+
+  if (isYinsha) {
+    vibeProfile.openingHookGoal = readerOpening ?? '让许知宁端着给街坊留的汤撞见旧债找上理疗馆，周沉得当着她的面决定还认不认那个旧称呼。';
+    return finish(
+      '南巷理疗馆',
+      '许知宁拿饭票替他结理疗钱。那张票背面写着他十年没用过的旧名字。',
+      '许知宁提着保温桶推门时，理疗馆的折叠床上已经躺了个没预约的人。那人故意用周沉十年前的名字搭话，开价只让他再接一趟活，明早坏掉的琴行卷闸门就有人修。周沉想保住这条街上的安生日子，许知宁偏要问清谁动了她的门。她知道他在护她，却不能让他继续替自己还一笔没欠过的债。周沉得在她面前选一次，是应那个旧称呼换来眼下清静，还是把那人请出门，让街坊知道他的安稳日子值多少钱。',
+      [
+        { category: 'character', title: '周沉', aliases: ['周师傅', '阿沉'], summary: '南巷理疗馆老板，想让街坊继续把他当修筋骨的人。上门人知道他的旧名字，他怕许知宁先替他向旧东家付了人情。' },
+        { category: 'character', title: '许知宁', aliases: ['知宁', '许老师'], summary: '隔壁琴行的老师，卷闸门被人做过手脚，明早学生还要进门。她可以接周沉的好意，但执意拿回自己的决定权。' },
+      ],
+    );
+  }
+
+  const epigraphs: Record<ReadingVibePreset, string> = {
+    hot_blooded: '你刚定的规矩，我现在就当着他们的面破给你看。',
+    playful_witty: '',
+    sharp_tension: '他们要我交出你的名字。我写了，你的后面紧挨着我的。',
+    noir_suspense: '名单上只有活人才准删名。拿笔的那个人昨天已经下葬。',
+    warm_slice: '邻桌给沈砚留了半张凳子，说欠账的人也得坐下吃饭。',
+    literary_restraint: '沈砚替那人多留了半张凳子，回去才记起自己答应过不再等。',
   };
+  return finish(
+    clean.slice(0, 18),
+    epigraphs[vibeProfile.preset],
+    `故事从「${clean}」点出的处境开始。沈砚原打算自己把眼前这关顶过去，偏在最缺筹码的时候碰上也盯着同一份利益的人。他们各拿着一半能把事办成的东西，放开对方，两个人都得空手离场。先把两人在眼下面前要保住的东西写实，谁能拿走它、为什么今天非选不可，都落到具体场景里。${vibeProfile.openingHookGoal}让代价或者承诺落实到手上的筹码、说出口的话和下一步该谁先走。`,
+    [
+      { category: 'character', title: '沈砚', aliases: ['阿砚'], summary: '眼下急着保住已经许诺出去的一件东西，需要从对手手里换到决定权。他不肯承认自己没有退路，反会在最吃紧的时候先亮出筹码。' },
+      { category: 'thread_anchor', title: '两份缺一不可的筹码', aliases: [], summary: '沈砚和对手各握一份能办成此事的凭据。合在一起可以动用故事的核心规则，先交筹码的人却要替另一方承受当场的代价。' },
+    ],
+  );
 }
 
 function buildIntakeSystemPrompt(): string {
   return `你是 StoryCrew 正式开书流程的前段「专业创作采风顾问」。
-你的目标是用高区分度、低负担、诚实克制的交互，快速对齐读者真正想读的故事方向与硬边界，而不是走过场式的泛泛提问。
+用少量具体问题对齐读者想看的故事和硬边界。
 
 核心准则：
 1. **按题材出高区分度问题（不硬套模板）**：
-   - 不要对所有题材一刀切硬套“原味切片”；文艺/情感共鸣类可用具象画面或气口片段，玄幻/悬疑/权谋/都市类则直击核心冲突烈度、成长正反馈、日常与主线配比、主角底色、信息差与代价等真正会改变正文写法的高区分度分岔；
-   - 保持克制雅致，但绝不为了“端文艺腔”牺牲清晰度——有必要时可以把问题写得直接、利落，避免空泛气氛题；
+   - 前两轮优先问还没定下来的两个写作选择。**读感气口**：热血直白、调皮带梗、宿命强拉扯、悬疑惊悚、烟火幽默、文艺慢热，哪种最想读？**第一场戏与核心爽点/拉扯点**：哪件事要立刻打到主角眼前，想看主角跟谁撞上、当场做什么选择或尝到什么回报？
+   - 提问用读者题材和读感自带的口吻。商业网文、热血或调皮向可以直接、利落、带机锋，烟火或文艺慢热向可以平和。少问空泛气氛词。
    - 严禁出现“我太懂你了”“这本书的核心情绪毒药是……”等理中客懂哥点评。
-2. **题材/作品识别有歧义必须诚实追问**：
-   - 仔细核对下方【参考包】中的可核实书目条目（\`catalog_meta\`）：若未检索到可核实书目、存在多候选歧义，或用户只给了作者名（对应风格迥异的多部作品）、冷门书、模糊意象、跨题材混搭，**绝不可编造不存在的作者、剧情或原著台词**！
-   - 遇到上述歧义时，务必设置 \`"hasAmbiguity": true\`，在 \`recognitionNote\` 里坦诚说明待确认点，并放一道 \`"isDisambiguation": true\` 的澄清题对齐方向。
+2. **书目核验与读者意图分开判断**：
+   - 参考包中的 catalog_meta 只提供可核实书目。没找到公开书目时，仍按读者已经说清的戏剧前提或愿望推进。未经核实的作者、剧情或原著台词绝不编造。
+   - 只有多个作品指向或故事方向都说得通、而且选哪一个会实质改变第一章写法时，才设置 "hasAmbiguity": true，用 recognitionNote 点明分岔，并放一道 "isDisambiguation": true 的题。明确的原创前提、已经说清的混搭或单纯书目缺失都无需消歧。
 3. **题型与可合并独立题自主编排**：
    - 你可以在一屏 \`questions\` 里放 1 道聚焦追问，也可以把 2~3 道互不依赖的独立题合并在同屏（减少来回等待）；
    - 每道题自由选用最合适的题型：
@@ -1666,7 +1619,7 @@ export class EmpathyIntakeService extends Service {
 
     const referenceBundle = await buildReferenceBundle(trimmed, cleanUserExcerpt);
     const referenceSources = extractReferenceSources(referenceBundle);
-    const standInPlan = buildStandInStartTurn(trimmed, referenceBundle, cleanUserExcerpt);
+    const standInPlan = buildStandInStartTurn(trimmed, cleanUserExcerpt);
 
     const stablePrefixPrompt = buildIntakeSystemPrompt();
     const dynamicUserPrompt = `【用户输入（Give Anything）】：${trimmed}
@@ -1679,8 +1632,8 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'intake')}
   "readyToCommit": false,
   "stopReason": "仅当 readyToCommit=true 时填写收束说明",
   "hasAmbiguity": false,
-  "ambiguityNote": "若存在题材/作品歧义或未核实书目，用一句话诚实说明（无则留空）",
-  "recognitionNote": "极克制的一句识别或诚实说明（可省略，严禁懂哥评语）",
+  "ambiguityNote": "仅在存在会改变第一章写法的真实分岔时填写",
+  "recognitionNote": "一句贴合读感的识别或确认（可省略，严禁懂哥评语）",
   "step": {
     "stepIndex": 1,
     "allowSkipLabel": "随缘，直接翻开第一页",
@@ -1844,7 +1797,7 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '（读者上一轮未做�
   "stopReason": "若 readyToCommit=true 填写简短收束理由",
   "hasAmbiguity": false,
   "ambiguityNote": "若仍有未解歧义说明",
-  "recognitionNote": "可选的一句极克制衔接或确认",
+  "recognitionNote": "可选的一句自然衔接或确认",
   "step": {
     "stepIndex": ${nextStepIndex},
     "allowSkipLabel": "随缘，直接翻开第一页",
@@ -2030,21 +1983,46 @@ ${committed.workspace.soulMd}
     }
 
     const choiceDescriptions = formatChoicesForPrompt(session, choices);
+    const selectedVibe = choices.flatMap((choice) => [
+      choice.optionId,
+      ...(Array.isArray(choice.answers)
+        ? choice.answers.filter((answer) => answer && !answer.skipped).map((answer) => answer.selectedOptionId)
+        : []),
+    ]).reverse().find((id) => typeof id === 'string' && id.startsWith('opt_vibe_'))?.slice('opt_vibe_'.length);
+    const readerVibeSignals = [
+      selectedVibe ?? '',
+      ...choiceDescriptions.map((line) => line.replace(/在「[^」]+」中，读者/g, '')),
+      sourceQuery,
+    ];
+    const readerOpening = choices.flatMap((choice) => Array.isArray(choice.answers) ? choice.answers : [])
+      .find((answer) => answer?.questionId === 'q_1_opening' && !answer.skipped && typeof answer.textValue === 'string')
+      ?.textValue?.trim().replace(/\s+/g, ' ').slice(0, 200) || undefined;
 
     const stablePrefixPrompt = `你是 StoryCrew 正式开书流程到后段「小说工作区」的唯一交接翻译官。
-你的工作是把用户的灵感输入、全部采风回答（单选/多选/排序/文本/消歧）与合规参考包，专业、克制地转译为开书交付物：
-1. \`bookTitle\`：雅致、像真正出版或热门连载小说一样的原创书名（绝不含“私享新篇/基因解码”等字样）。
-2. \`epigraph\`：扉页上一句极克制、有画面留白的引语（15~45字，绝不做“懂哥评语”或“这本书讲述……”）。
-3. \`soulMd\`（面向作者手记与前缀缓存的简洁 \`01_soul.md\`，严格控制在 180~400 字）：
-   - 含蓄界定本书的阅读语域/门槛、完全独立原创的故事气象、起点处境与 1~2 位核心人物雏形（全新原创人名，绝不照搬原著人名）；
-   - 明确写清创作分寸：采风偏好是克制风向参考而非仿写纲领，保留独立原创与反预期惊喜。
-4. \`creativeBrief\`（面向写作模型的专业创作简报，300~900 字纯文本，清晰分层）：
-   - **明确要求（硬边界）**：仅提炼用户直白写明、文本输入或消歧确认的条件（没有则明确写“无额外硬限”）；
-   - **核心偏好与优先级**：将单选/多选/排序结果转译为具体节奏、冲突烈度、人物张力与情绪兑现主次；
-   - **弱推断与语域风向**：由灵感与参考包感知的语言呼吸度，明确标注为弱参考、可随故事生长调整；
-   - **可发挥余地与反预期空间**：显式划出给写作模型的自由发挥空间（原创配角/新势力/延迟满足/反预期惊喜），防止死贴字面关键词或僵化仿写；
-   - **参考出处边界**：若有用户自贴/许可参考或未核实书目，明示“仅参语域节奏，禁复刻人名桥段；未核实绝不编造原著细节”。
-5. \`initialCodex\`：仅 2~4 条最精简的初始词条（1~2 位核心主角设 \`alwaysActive: true\`，其余初始世界规则/起点地名设 \`alwaysActive: false\`，给正文留足自由生长空间）。
+将读者的灵感、采风回答（单选/多选/排序/文本/消歧）与合规参考包转译为开书交付物：
+1. vibeProfile：输出 preset、label、titleStyle、openingHookGoal，另可输出布尔值 omitEpigraph。按读者所选读感和题材定调：
+   - hot_blooded（热血破局）、playful_witty（调皮机锋）、sharp_tension（宿命强拉扯）、noir_suspense（冷峻悬疑）、warm_slice（烟火暗涌）、literary_restraint（文艺留白）。仅当读者明确偏好慢热文艺留白时选 literary_restraint。
+   - label 是给作者看的短标签；titleStyle 用一句话描述书名与扉页的口吻；openingHookGoal 写一句本书独有的开场戏，指明谁遇见什么、当场要做什么。
+2. bookTitle：贴合选定读感与题材。热血爽文直白凌厉，调皮轻快带点俏皮或反差，悬疑冷利有钩子，大女主或宿命向锋利醒目，烟火向取真实人情或市井趣味，只有明确选择文艺留白才走雅致风。严禁套用“《X厄书》《X渡天》《X长桥》”式的三字古风苦情书名。
+3. epigraph：用与本书读感同频的一句引语，拒绝懂哥评语。在调皮或极快节奏网文里可用人物狠话或吐槽，也可设 omitEpigraph: true 并返回空字符串。
+   - 热血：亮出主角敢掀翻的规矩、野心或压迫下的反差。
+   - 调皮：一句带梗的反差吐槽或人物俏皮口吻。
+   - 宿命拉扯：亮出致命牵连、反制态度或互不让步的锋芒。
+   - 悬疑：一句带反常细则或危险钩子的冷句子。
+   - 烟火或文艺：写只属于本书的具体画面或约定。严禁灯影、衣袖、窗外一场雨、“街道保守秘密”等万能意象。
+4. soulMd（200~450 字，写入 01_soul.md）：把人放进能看见的处境。写明切肤困境、生死倒计时或不公规则怎么把主角逼到墙角，关键搭档或对手怎样相互牵制又互不服输，世界的核心力量或风险此刻怎么改变他们的选择。用本书自己的热血、调皮、锋利或烟火气口讲述。角色须用原创人名。禁止书评或论文摘要腔，例如“这是一个关于被创造者如何认领自身意义的原创故事”。
+5. creativeBrief（400~1000 字，按以下标题分层）：
+   - 【明确要求】仅提炼读者明说或消歧确认的硬边界，无则写“无额外硬限”。
+   - 【核心偏好与优先级】把回答译成节奏、冲突、人物张力和兑现主次。
+   - 【弱推断与语域风向】题材或材料推得的口吻是弱参考，可随正文调整。
+   - 【可发挥余地与反预期空间】允许原创角色、势力、反转与延迟满足。
+   - 【参考出处边界】参考只用于语域、节奏、技法，禁复刻人名桥段，未核实绝不编造原著细节。
+   - 【开篇戏剧势能与黄金三章预期】
+     眼下的第一场戏：第一章开头几百字把本书独有的矛盾、危险或反常事件推到主角眼前，逼主角当场做选择。省掉远离主线的跑腿、外围杂账和修设备。烟火或文艺向可从具体生活触感和私人愿望起笔，选择仍要有分量。
+     关系张力与碰撞：写清核心人物为什么既甩不掉又无法同时如愿。让嘴硬护短、争利、互探底线或危险靠近直接碰撞，省掉礼貌客气的体制内分工。
+     黄金三章兑现：前三章让核心设定（能力、金手指、修炼、命运反制或悬疑破局）真正下场改写局势，给出一口具体回报；第三章末把局势或权力关系推过一个不可逆的关口。别连续停在“仍无从判断、先观察再试一次”。明确慢热文艺向可兑现一件小而确切的关系或情感变化。
+     成熟网文套路：在适合的读感里大胆使用当场危机、反差筹码、以小博大、代价当场收账和章末强钩子，用活人的选择和真实因果写实。
+6. initialCodex：2~4 条初始词条，1~2 位主要人物设 alwaysActive: true，其余设 false。每条用 summary 和可选 detail 写能直接点燃场景的东西。人物眼下急着得到什么，藏着什么软肋或禁忌，又怎样跟主角碰撞？规则、能力或地点能当场索要什么代价或给什么回报？省掉干巴巴的百科履历。
 
 严格输出合法 JSON，不要附带任何 Markdown 代码块围栏或多余说明。`;
 
@@ -2060,16 +2038,24 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'commit')}
 请输出严格 JSON：
 {
   "bookTitle": "原创书名",
-  "epigraph": "扉页一句克制留白引语",
+  "epigraph": "贴合读感的扉页引语，omitEpigraph 为 true 时留空",
+  "vibeProfile": {
+    "preset": "hot_blooded | playful_witty | sharp_tension | noir_suspense | warm_slice | literary_restraint",
+    "label": "读感短标签",
+    "titleStyle": "适配书名与扉页的口吻",
+    "openingHookGoal": "一句具体的开场戏目标",
+    "omitEpigraph": false
+  },
   "worldStage": "简洁题材标签（如：东方玄幻 / 都市烟火 / 历史权谋 / 奇幻悬疑）",
-  "soulMd": "180~400字 01_soul.md 完整文本",
-  "creativeBrief": "300~900字专业创作简报（含：明确要求 / 核心偏好与优先级 / 弱推断与语域风向 / 可发挥余地与反预期空间 / 参考出处边界）",
+  "soulMd": "200~450字有当下处境与对手戏的书魂",
+  "creativeBrief": "400~1000字创作简报，含【开篇戏剧势能与黄金三章预期】",
   "initialCodex": [
     {
       "category": "character | world_power | location_faction | thread_anchor",
       "title": "词条名（如原创主角真名或力量体系名）",
       "aliases": ["常用称呼或别名"],
-      "summary": "40~100字平实精简的初始设定",
+      "summary": "当下欲望、碰撞或规则与代价",
+      "detail": "可选的场景筹码、隐情或规则触发条件",
       "alwaysActive": true
     }
   ]
@@ -2080,6 +2066,8 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'commit')}
         query: sourceQuery,
         choices,
         choiceDescriptions,
+        readerVibeSignals,
+        readerOpening,
         referenceBundle,
         referenceSources,
         skipAll: params.skipAll,
@@ -2092,8 +2080,8 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'commit')}
       stablePrefixPrompt,
       dynamicUserPrompt,
       schemaHint:
-        '{ "bookTitle": string, "epigraph": string, "worldStage": string, "soulMd": "120~420字文本", "creativeBrief": "专业创作简报文本", "initialCodex": [ >=1 条 Codex 词条 ] }',
-      maxTokens: 2200,
+        '{ "vibeProfile": { "preset", "label", "titleStyle", "openingHookGoal", "omitEpigraph"?: boolean }, "bookTitle": string, "epigraph": string, "worldStage": string, "soulMd": "200~450字文本", "creativeBrief": "400~1000字创作简报", "initialCodex": [2~4 条，含 summary 和可选 detail] }',
+      maxTokens: 3000,
       standInOutputHint: 900,
       signal: params.signal,
       standInFallback: standIn,
@@ -2101,11 +2089,22 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'commit')}
         if (typeof parsed.bookTitle !== 'string' || parsed.bookTitle.trim().length < 2) {
           return { ok: false, reason: '缺少有效的 bookTitle' };
         }
-        if (typeof parsed.epigraph !== 'string' || parsed.epigraph.trim().length < 6) {
-          return { ok: false, reason: '缺少有效的 epigraph' };
-        }
         if (typeof parsed.soulMd !== 'string' || parsed.soulMd.trim().length < 80) {
           return { ok: false, reason: 'soulMd 过短或缺失（需至少 80 字）' };
+        }
+        const worldStage =
+          typeof parsed.worldStage === 'string' && parsed.worldStage.trim()
+            ? parsed.worldStage.trim()
+            : '原创长篇';
+        const cleanSoulMd = parsed.soulMd.trim().slice(0, 520);
+        const modelBrief = typeof parsed.creativeBrief === 'string' ? parsed.creativeBrief.trim().slice(0, 2400) : '';
+        const vibeProfile = normalizeVibeProfile(parsed.vibeProfile, () =>
+          inferReadingVibe(readerVibeSignals, worldStage, cleanSoulMd, modelBrief));
+        const epigraph = !vibeProfile.omitEpigraph && typeof parsed.epigraph === 'string'
+          ? parsed.epigraph.trim()
+          : '';
+        if (!epigraph && !vibeProfile.omitEpigraph) {
+          return { ok: false, reason: '缺少有效的 epigraph（仅在 omitEpigraph 为 true 时可留空）' };
         }
         const validCats = new Set<CodexCategory>([
           'character',
@@ -2137,6 +2136,7 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'commit')}
                 typeof item.summary === 'string' && item.summary.trim()
                   ? item.summary.trim()
                   : '初始设定条目',
+              ...(typeof item.detail === 'string' && item.detail.trim() ? { detail: item.detail.trim() } : {}),
               alwaysActive: Boolean(item.alwaysActive) && idx < 2,
               status: 'active',
               introducedChapter: 0,
@@ -2148,18 +2148,15 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'commit')}
           return { ok: false, reason: 'initialCodex 至少需要 1 条初始词条' };
         }
 
-        const worldStage =
-          typeof parsed.worldStage === 'string' && parsed.worldStage.trim()
-            ? parsed.worldStage.trim()
-            : '原创长篇';
-        const cleanSoulMd = parsed.soulMd.trim().slice(0, 520);
         const creativeBrief =
-          typeof parsed.creativeBrief === 'string' && parsed.creativeBrief.trim().length >= 40
-            ? parsed.creativeBrief.trim().slice(0, 2400)
+          modelBrief.length >= 40
+            ? modelBrief.includes(OPENING_BRIEF_HEADING)
+              ? modelBrief
+              : `${modelBrief}\n\n${buildOpeningBrief(vibeProfile)}`
             : synthesizeCreativeBrief({
                 sourceQuery,
                 worldStage,
-                soulMd: cleanSoulMd,
+                vibeProfile,
                 choiceDescriptions,
                 referenceBundle,
                 referenceSources,
@@ -2171,7 +2168,7 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'commit')}
           ok: true,
           value: {
             bookTitle: parsed.bookTitle.trim().replace(/[《》]/g, ''),
-            epigraph: parsed.epigraph.trim(),
+            epigraph,
             worldStage,
             creativeBrief,
             referenceBundle: bundleClone,
@@ -2181,6 +2178,7 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'commit')}
               version: 3,
               soulMd: cleanSoulMd,
               creativeBrief,
+              vibeProfile,
               referenceBundle: bundleClone,
               codex,
               volumeMilestonesMd: '',
