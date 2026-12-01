@@ -18,10 +18,19 @@ export class LookAheadQueueService extends Service {
   private readonly jobs = new Map<string, LookAheadJobStatus>();
   private readonly controllers = new Map<string, AbortController>();
   private readonly store: CanonStore;
+  private fingerprintResolver?: () => string;
 
   constructor(ctx: Context, store: CanonStore) {
     super(ctx, 'lookAhead');
     this.store = store;
+  }
+
+  setFingerprintResolver(resolve: () => string): void {
+    this.fingerprintResolver = resolve;
+  }
+
+  private matchesFingerprint(fingerprint?: string): boolean {
+    return !this.fingerprintResolver || fingerprint === this.fingerprintResolver();
   }
 
   private key(projectId: string, branchId: string): string {
@@ -94,7 +103,7 @@ export class LookAheadQueueService extends Service {
       existing.targetChapterNumber === head.expectedNextChapterNumber &&
       existing.revision === head.revision;
 
-    if (!matchesCurrentHead) {
+    if (!matchesCurrentHead || !this.matchesFingerprint(existing.generationFingerprint)) {
       return this.buildIdleStatus(projectId, branchId, head);
     }
 
@@ -105,7 +114,8 @@ export class LookAheadQueueService extends Service {
         head.headChapterId!,
         head.revision,
       );
-      if (!cached || cached.chapterNumber !== head.expectedNextChapterNumber) {
+      if (!cached || cached.chapterNumber !== head.expectedNextChapterNumber ||
+          !this.matchesFingerprint(cached.generationFingerprint)) {
         return this.buildIdleStatus(projectId, branchId, head);
       }
     }
@@ -153,6 +163,12 @@ export class LookAheadQueueService extends Service {
     });
   }
 
+  invalidateAll(): void {
+    this.disposeAll();
+    this.store.clearAllPreproducedChapters();
+    this.jobs.clear();
+  }
+
   /**
    * Schedules background silent pre-production of Chapter N+1.
    * Guarded by BOTH branch revision AND actual branch `headChapterId` so superseded parent jobs
@@ -174,17 +190,20 @@ export class LookAheadQueueService extends Service {
     }
 
     const revision = head.revision;
+    const generationFingerprint = this.fingerprintResolver?.();
     const k = this.key(projectId, branchId);
 
     // Already ready for this exact current parent chapter + revision
     const cached = this.store.getPreproducedChapter(projectId, branchId, afterChapterId, revision);
-    if (cached && cached.chapterNumber === targetChapterNumber) {
+    if (cached && cached.chapterNumber === targetChapterNumber &&
+        this.matchesFingerprint(cached.generationFingerprint)) {
       this.jobs.set(k, {
         projectId,
         branchId,
         afterChapterId,
         targetChapterNumber,
         revision,
+        generationFingerprint,
         status: 'ready',
         readyChapterId: cached.id,
         updatedAt: new Date().toISOString(),
@@ -203,6 +222,7 @@ export class LookAheadQueueService extends Service {
       afterChapterId,
       targetChapterNumber,
       revision,
+      generationFingerprint,
       status: 'producing',
       updatedAt: new Date().toISOString(),
     });
@@ -222,12 +242,14 @@ export class LookAheadQueueService extends Service {
           this.controllers.get(k) !== controller ||
           liveHead.revision !== revision ||
           liveHead.headChapterId !== afterChapterId ||
+          !this.matchesFingerprint(generationFingerprint) ||
           chapter.chapterNumber !== liveHead.expectedNextChapterNumber
         ) {
           return;
         }
 
         chapter.isPreproduced = true;
+        if (generationFingerprint !== undefined) chapter.generationFingerprint = generationFingerprint;
         this.store.savePreproducedChapter(projectId, branchId, afterChapterId, revision, chapter);
 
         this.jobs.set(k, {
@@ -236,6 +258,7 @@ export class LookAheadQueueService extends Service {
           afterChapterId,
           targetChapterNumber,
           revision,
+          generationFingerprint,
           status: 'ready',
           readyChapterId: chapter.id,
           updatedAt: new Date().toISOString(),
@@ -246,7 +269,8 @@ export class LookAheadQueueService extends Service {
           controller.signal.aborted ||
           this.controllers.get(k) !== controller ||
           liveHead.revision !== revision ||
-          liveHead.headChapterId !== afterChapterId
+          liveHead.headChapterId !== afterChapterId ||
+          !this.matchesFingerprint(generationFingerprint)
         ) {
           return;
         }
@@ -256,6 +280,7 @@ export class LookAheadQueueService extends Service {
           afterChapterId,
           targetChapterNumber,
           revision,
+          generationFingerprint,
           status: 'error',
           error: err instanceof Error ? err.message : String(err),
           updatedAt: new Date().toISOString(),
@@ -263,6 +288,7 @@ export class LookAheadQueueService extends Service {
       } finally {
         if (this.controllers.get(k) === controller) {
           this.controllers.delete(k);
+          if (this.jobs.get(k)?.status === 'producing') this.jobs.delete(k);
         }
       }
     })();
@@ -281,7 +307,8 @@ export class LookAheadQueueService extends Service {
       return null;
     }
     const cached = this.store.getPreproducedChapter(projectId, branchId, afterChapterId, head.revision);
-    if (!cached || cached.chapterNumber !== head.expectedNextChapterNumber) {
+    if (!cached || cached.chapterNumber !== head.expectedNextChapterNumber ||
+        !this.matchesFingerprint(cached.generationFingerprint)) {
       return null;
     }
     this.store.clearPreproducedChapters(branchId);

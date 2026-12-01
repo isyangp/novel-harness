@@ -9,17 +9,20 @@ import type {
   EmpathyIntakeChoice,
   HarnessRuntimeConfig,
   PresentationMode,
+  RuntimeConfigPatch,
   StoryCustomization,
-  StoryWorkspaceSnapshot,
+  WorkspacePatch,
 } from '@novel-harness/contracts';
 import {
   CREW_PRESETS,
   HOOK_CARDS,
   storyCrewBundlePlugin,
+  WorkspaceRevisionConflictError,
 } from '@novel-harness/crew';
 import {
   computeBuildFingerprint,
   CREW_ROLE_LABELS,
+  getActiveRecentProseMode,
   NovelHarnessKernel,
   redactSecrets,
 } from '@novel-harness/kernel';
@@ -144,6 +147,17 @@ export async function createNovelHarnessServer(options?: {
     kernel.canon.updateProject(stored);
   };
 
+  const applyRuntimeConfig = (apply: () => HarnessRuntimeConfig) => {
+    const extra = { recentProseMode: getActiveRecentProseMode() };
+    const beforeFingerprint = kernel.router.getLookAheadGenerationFingerprint(extra);
+    const beforeLookAheadEnabled = kernel.router.getConfig().lookAheadEnabled;
+    const { lookAheadEnabled: afterLookAheadEnabled } = apply();
+    const afterFingerprint = kernel.router.getLookAheadGenerationFingerprint(extra);
+    if (beforeFingerprint !== afterFingerprint || (beforeLookAheadEnabled && !afterLookAheadEnabled)) {
+      kernel.lookAhead.invalidateAll();
+    }
+  };
+
   const requestHandler = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const method = req.method || 'GET';
     const url = new URL(req.url || '/', `http://${host}:${port}`);
@@ -229,8 +243,8 @@ export async function createNovelHarnessServer(options?: {
       }
 
       if (method === 'PUT' && pathname === '/api/runtime/config') {
-        const body = await readJsonBody<Partial<HarnessRuntimeConfig>>(req);
-        kernel.router.updateConfig(body);
+        const body = await readJsonBody<RuntimeConfigPatch>(req);
+        applyRuntimeConfig(() => kernel.router.updateConfig(body));
         sendJson(res, 200, {
           runtimeConfig: kernel.router.getSanitizedConfig(),
         });
@@ -239,7 +253,7 @@ export async function createNovelHarnessServer(options?: {
 
       if (method === 'POST' && pathname === '/api/runtime/switch-provider') {
         const body = await readJsonBody<{ providerId: string; model?: string }>(req);
-        kernel.router.applyGlobalProvider(body.providerId, body.model);
+        applyRuntimeConfig(() => kernel.router.applyGlobalProvider(body.providerId, body.model));
         sendJson(res, 200, {
           runtimeConfig: kernel.router.getSanitizedConfig(),
         });
@@ -594,14 +608,32 @@ export async function createNovelHarnessServer(options?: {
         if (method === 'PUT' && subPath === '/workspace') {
           const body = await readJsonBody<{
             branchId?: string;
-            patch: Partial<StoryWorkspaceSnapshot>;
+            baseRevision?: number;
+            patch: WorkspacePatch;
+            deletedCodexIds?: string[];
+            deletedSummaryChapters?: number[];
           }>(req);
           const updated = await kernel.ctx.storyCrew.updateBranchWorkspace({
             projectId,
             branchId: body.branchId,
+            baseRevision: body.baseRevision,
             patch: body.patch || {},
+            deletedCodexIds: body.deletedCodexIds,
+            deletedSummaryChapters: body.deletedSummaryChapters,
           });
           sendJson(res, 200, updated);
+          return;
+        }
+
+        if (method === 'POST' && subPath === '/workspace/restore-archive') {
+          const body = await readJsonBody<{ branchId?: string; archiveId?: string; baseRevision?: number }>(req);
+          const restored = await kernel.ctx.storyCrew.restoreArchivedVolume({
+            projectId,
+            branchId: body.branchId,
+            archiveId: body.archiveId,
+            baseRevision: body.baseRevision,
+          });
+          sendJson(res, 200, restored);
           return;
         }
 
@@ -784,6 +816,16 @@ export async function createNovelHarnessServer(options?: {
 
       sendJson(res, 404, { error: `Not Found: ${method} ${pathname}` });
     } catch (err) {
+      if (err instanceof WorkspaceRevisionConflictError) {
+        sendJson(res, err.statusCode, {
+          error: err.message,
+          code: err.code,
+          branchId: err.branchId,
+          revision: err.currentRevision,
+          workspace: err.workspace,
+        });
+        return;
+      }
       sendJson(res, 500, { error: redactErrorMessage(err) });
     }
   };

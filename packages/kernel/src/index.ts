@@ -8,6 +8,7 @@ export {
   createDefaultHarnessConfig,
   createDefaultProviders,
   createDefaultRoleRoutes,
+  getActiveRecentProseMode,
 } from './config.js';
 export { NovelHarnessKernel, type KernelBootOptions } from './harness.js';
 export { LookAheadQueueService, type PreproduceTaskFn } from './lookahead.js';

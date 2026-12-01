@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import type {
-  CodexCategory,
-  CodexEntry,
-  StoryWorkspaceSnapshot,
-  WhisperArchiveEntry,
+import {
+  getManualWhisper,
+  type CodexCategory,
+  type CodexEntry,
+  type StoryWorkspaceSnapshot,
+  type VerifiedQuoteAnchor,
+  type WhisperArchiveEntry,
+  type WorkspacePatch,
 } from '@novel-harness/contracts';
 import {
   CheckCircle2,
@@ -15,11 +18,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, WorkspaceConflictError, type WorkspaceResponse } from '../api';
 
 interface Props {
   projectId: string;
-  branchId: string;
+  branchId?: string;
   onClose: () => void;
   onSaved: () => void;
   onNotify: (msg: string) => void;
@@ -33,6 +36,135 @@ const CATEGORY_LABELS: Record<CodexCategory, string> = {
 };
 
 const FOLD_LIMIT = 3;
+
+const notebookFields = [
+  'soulMd', 'creativeBrief', 'volumeMilestonesMd', 'whisperMd', 'whisperArchive', 'pendingReaderNotes',
+] as const;
+const codexFields = ['title', 'category', 'aliases', 'summary', 'detail', 'status', 'alwaysActive'] as const;
+const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const sameAnchor = (a: VerifiedQuoteAnchor, b: VerifiedQuoteAnchor) =>
+  a.chapterNumber === b.chapterNumber && a.chapterId === b.chapterId && a.quote === b.quote;
+
+function toNotebookWorkspace(workspace: StoryWorkspaceSnapshot): StoryWorkspaceSnapshot {
+  return {
+    ...workspace,
+    whisperMd: getManualWhisper(workspace),
+    autoWhisperMd: workspace.autoWhisperMd ??
+      (workspace.manualEditedFields?.includes('whisperMd') ? undefined : workspace.whisperMd),
+  };
+}
+
+function changedExclusions(previous?: VerifiedQuoteAnchor[], edited?: VerifiedQuoteAnchor[]) {
+  return (edited ?? []).filter((anchor) => {
+    const original = previous?.find((candidate) => sameAnchor(candidate, anchor));
+    return original && Boolean(original.excludedFromPrompt) !== Boolean(anchor.excludedFromPrompt);
+  });
+}
+
+function getNotebookChanges(base: StoryWorkspaceSnapshot, draft: StoryWorkspaceSnapshot) {
+  const patch: WorkspacePatch = Object.fromEntries(
+    notebookFields.filter((field) => !sameValue(base[field], draft[field]))
+      .map((field) => [field, draft[field]]),
+  );
+  const changedCodex = draft.codex.flatMap((entry) => {
+    const original = base.codex.find(({ id }) => id === entry.id);
+    if (!original) return [entry];
+    const fields = codexFields.filter((field) => !sameValue(original[field], entry[field]));
+    const keyQuotes = changedExclusions(original.keyQuotes, entry.keyQuotes);
+    if (fields.length === 0 && keyQuotes.length === 0) return [];
+    return [{
+      id: entry.id,
+      ...Object.fromEntries(fields.map((field) => [field, entry[field]])),
+      ...(keyQuotes.length > 0 ? { keyQuotes } : {}),
+    }];
+  });
+  const changedSummaries = draft.recentSummaries.flatMap((entry) => {
+    const original = base.recentSummaries.find(({ chapterNumber }) => chapterNumber === entry.chapterNumber);
+    const keyQuotes = changedExclusions(original?.keyQuotes, entry.keyQuotes);
+    return keyQuotes.length ? [{ chapterNumber: entry.chapterNumber, keyQuotes }] : [];
+  });
+  if (changedCodex.length) patch.codex = changedCodex;
+  if (changedSummaries.length) patch.recentSummaries = changedSummaries;
+  const deletedCodexIds = base.codex.filter(({ id }) => !draft.codex.some((entry) => entry.id === id))
+    .map(({ id }) => id);
+  return { patch, deletedCodexIds };
+}
+
+function applyExclusions(anchors?: VerifiedQuoteAnchor[], changes?: VerifiedQuoteAnchor[]) {
+  return anchors?.map((anchor) => {
+    const edit = changes?.find((candidate) => sameAnchor(candidate, anchor));
+    return edit ? { ...anchor, excludedFromPrompt: edit.excludedFromPrompt } : anchor;
+  });
+}
+
+function rebaseList<T extends { id: string }>(base: T[], edited: T[], latest: T[]): T[] {
+  const merged = new Map(latest.map((item) => [item.id, item]));
+  for (const item of base) {
+    if (!edited.some(({ id }) => id === item.id)) merged.delete(item.id);
+  }
+  for (const item of edited) {
+    if (!sameValue(item, base.find(({ id }) => id === item.id))) merged.set(item.id, item);
+  }
+  return [...merged.values()];
+}
+
+function rebaseNotebook(
+  base: StoryWorkspaceSnapshot,
+  draft: StoryWorkspaceSnapshot,
+  latest: StoryWorkspaceSnapshot,
+): StoryWorkspaceSnapshot {
+  const { patch, deletedCodexIds } = getNotebookChanges(base, draft);
+  const codex = new Map(latest.codex.map((entry) => [entry.id, entry]));
+  for (const id of deletedCodexIds) codex.delete(id);
+  for (const { id, keyQuotes, ...fields } of patch.codex ?? []) {
+    const entry = codex.get(id) ?? draft.codex.find((candidate) => candidate.id === id);
+    if (entry) codex.set(id, { ...entry, ...fields, keyQuotes: applyExclusions(entry.keyQuotes, keyQuotes) });
+  }
+  return {
+    ...latest,
+    soulMd: patch.soulMd ?? latest.soulMd,
+    creativeBrief: patch.creativeBrief ?? latest.creativeBrief,
+    volumeMilestonesMd: patch.volumeMilestonesMd ?? latest.volumeMilestonesMd,
+    whisperMd: patch.whisperMd ?? latest.whisperMd,
+    whisperArchive: patch.whisperArchive
+      ? rebaseList(base.whisperArchive ?? [], patch.whisperArchive, latest.whisperArchive ?? [])
+      : latest.whisperArchive,
+    pendingReaderNotes: patch.pendingReaderNotes
+      ? rebaseList(base.pendingReaderNotes, patch.pendingReaderNotes, latest.pendingReaderNotes)
+      : latest.pendingReaderNotes,
+    codex: [...codex.values()],
+    recentSummaries: latest.recentSummaries.map((entry) => {
+      const edit = patch.recentSummaries?.find(({ chapterNumber }) => chapterNumber === entry.chapterNumber);
+      return edit ? { ...entry, keyQuotes: applyExclusions(entry.keyQuotes, edit.keyQuotes) } : entry;
+    }),
+  };
+}
+
+function QuoteAnchors({ anchors, onToggle }: {
+  anchors?: VerifiedQuoteAnchor[];
+  onToggle: (index: number) => void;
+}) {
+  if (!anchors?.length) return null;
+  return (
+    <ul style={{ listStyle: 'none', padding: 0, margin: '8px 0' }}>
+      {anchors.map((anchor, index) => (
+        <li key={`${anchor.chapterId ?? anchor.chapterNumber}:${anchor.quote}`} style={{ marginBottom: 8 }}>
+          <span className="tag-subtle">第 {anchor.chapterNumber} 章</span>{' '}
+          <q>{anchor.quote}</q>{' '}
+          <button type="button" className="ghost-btn" onClick={() => onToggle(index)}>
+            {anchor.excludedFromPrompt ? '恢复参与写作' : '不喂给模型'}
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function toggleQuote(anchors: VerifiedQuoteAnchor[] | undefined, index: number) {
+  return anchors?.map((anchor, i) =>
+    i === index ? { ...anchor, excludedFromPrompt: !anchor.excludedFromPrompt } : anchor,
+  );
+}
 
 function splitVolumeMilestones(md: string): string[] {
   const trimmed = md.trim();
@@ -62,9 +194,12 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
 }) => {
   const [tab, setTab] = useState<'soul' | 'codex' | 'timeline' | 'whisper'>('soul');
   const [workspace, setWorkspace] = useState<StoryWorkspaceSnapshot | null>(null);
+  const [loaded, setLoaded] = useState<WorkspaceResponse | null>(null);
+  const [conflict, setConflict] = useState<WorkspaceResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [retryingChapterId, setRetryingChapterId] = useState<string | null>(null);
+  const [restoringArchiveId, setRestoringArchiveId] = useState<string | null>(null);
 
   // Auto-collapse states (default collapsed when > 3)
   const [summariesExpanded, setSummariesExpanded] = useState(false);
@@ -74,12 +209,25 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
   const [archiveExpanded, setArchiveExpanded] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     setLoading(true);
+    setConflict(null);
     api
       .getWorkspace(projectId, branchId)
-      .then((res) => setWorkspace(res.workspace))
-      .catch((err) => onNotify(err instanceof Error ? err.message : '加载手记失败'))
-      .finally(() => setLoading(false));
+      .then((res) => {
+        if (cancelled) return;
+        const next = toNotebookWorkspace(res.workspace);
+        setLoaded({ ...res, workspace: next });
+        setWorkspace(next);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setLoaded(null);
+        setWorkspace(null);
+        onNotify(err instanceof Error ? err.message : '加载手记失败');
+      })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
   }, [projectId, branchId, onNotify]);
 
   useEffect(() => {
@@ -90,29 +238,56 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
+  const resolvedBranchId = loaded?.branchId;
+  const loadedRevision = loaded?.revision;
+  const busy = saving || retryingChapterId !== null || restoringArchiveId !== null;
+  const changes = useMemo(
+    () => loaded && workspace ? getNotebookChanges(loaded.workspace, workspace) : null,
+    [loaded, workspace],
+  );
+  const hasChanges = changes && (Object.keys(changes.patch).length > 0 || changes.deletedCodexIds.length > 0);
+
+  const useLatest = (res: WorkspaceResponse, keepEdits: boolean) => {
+    const latest = toNotebookWorkspace(res.workspace);
+    setWorkspace(keepEdits && loaded && workspace
+      ? rebaseNotebook(loaded.workspace, workspace, latest)
+      : latest);
+    setLoaded({ ...res, workspace: latest });
+    setConflict(null);
+  };
+
+  const handleWorkspaceError = (err: unknown, fallback: string) => {
+    if (err instanceof WorkspaceConflictError && err.latest.branchId === resolvedBranchId) {
+      setConflict(err.latest);
+    } else {
+      onNotify(err instanceof Error ? err.message : fallback);
+    }
+  };
+
   const handleSave = async () => {
-    if (!workspace || saving) return;
+    if (!changes || !hasChanges || busy || conflict) return;
     setSaving(true);
     try {
       const res = await api.updateWorkspace(projectId, {
-        branchId,
-        patch: workspace,
+        branchId: resolvedBranchId,
+        baseRevision: loadedRevision,
+        ...changes,
       });
-      setWorkspace(res.workspace);
+      useLatest(res, false);
       onSaved();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '保存手记失败');
+      handleWorkspaceError(err, '保存手记失败');
     } finally {
       setSaving(false);
     }
   };
 
   const handleRetryScribe = async (chapterId: string, chapterNumber: number) => {
-    if (retryingChapterId) return;
+    if (!resolvedBranchId || busy || conflict) return;
     setRetryingChapterId(chapterId);
     try {
       const res = await api.retryChapterScribe(projectId, chapterId);
-      setWorkspace(res.workspace);
+      useLatest(await api.getWorkspace(projectId, resolvedBranchId), true);
       onSaved();
       onNotify(
         res.mode === 'historical_backfill'
@@ -120,9 +295,28 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
           : `已重试补记第 ${chapterNumber} 章手记`,
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : `补记第 ${chapterNumber} 章失败`);
+      handleWorkspaceError(err, `补记第 ${chapterNumber} 章失败`);
     } finally {
       setRetryingChapterId(null);
+    }
+  };
+
+  const handleRestoreArchive = async (archiveId: string) => {
+    if (!resolvedBranchId || busy || conflict) return;
+    setRestoringArchiveId(archiveId);
+    try {
+      const res = await api.restoreWorkspaceArchive(projectId, {
+        branchId: resolvedBranchId,
+        baseRevision: loadedRevision,
+        archiveId,
+      });
+      useLatest(res, true);
+      if (res.restoredVolume) onSaved();
+      onNotify(res.restoredVolume ? '卷志已恢复' : '该卷志已不在归档中');
+    } catch (err) {
+      handleWorkspaceError(err, '恢复卷志失败');
+    } finally {
+      setRestoringArchiveId(null);
     }
   };
 
@@ -175,6 +369,8 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
       chapterNumber: latestCh || undefined,
       status: 'completed',
       completedAt: new Date().toISOString(),
+      source: 'manual',
+      reason: 'manual_complete',
     };
     setWorkspace({
       ...workspace,
@@ -323,12 +519,20 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
         </div>
 
         <div className="panel-body">
-          {loading || !workspace ? (
+          {conflict && (
+            <div className="codex-item" role="alert">
+              <p>本分支的手记已更新。你的修改仍保留，合并后可检查内容并重新保存。</p>
+              <button type="button" className="subtle-btn" onClick={() => useLatest(conflict, true)}>
+                合并最新手记
+              </button>
+            </div>
+          )}
+          {loading ? (
             <div style={{ color: 'var(--ink-muted)', fontSize: 13 }}>
               <span className="spinner-ring" style={{ marginRight: 8 }} /> 正在读取手记…
             </div>
-          ) : (
-            <>
+          ) : workspace && (
+            <fieldset disabled={busy} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
               {tab === 'soul' && (
                 <div>
                   <label className="field-label">
@@ -499,6 +703,25 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
                         onChange={(e) => updateCodex(entry.id, { summary: e.target.value })}
                         placeholder="身份、境界/规则、当前状态…"
                       />
+                      <details style={{ marginTop: 8 }}>
+                        <summary>展开详版记忆与原文锚点</summary>
+                        {entry.detailStale && (
+                          <p style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                            旧详版已暂停喂给模型，保存新详版后恢复
+                          </p>
+                        )}
+                        <textarea
+                          aria-label={`${entry.title}的详版记忆`}
+                          className="field-textarea"
+                          rows={3}
+                          value={entry.detail ?? ''}
+                          onChange={(e) => updateCodex(entry.id, { detail: e.target.value })}
+                        />
+                        <QuoteAnchors
+                          anchors={entry.keyQuotes}
+                          onToggle={(index) => updateCodex(entry.id, { keyQuotes: toggleQuote(entry.keyQuotes, index) })}
+                        />
+                      </details>
                     </div>
                   ))}
                 </div>
@@ -523,7 +746,7 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
                             <button
                               type="button"
                               className="subtle-btn compact"
-                              disabled={retryingChapterId !== null}
+                              disabled={Boolean(conflict)}
                               onClick={() => void handleRetryScribe(item.chapterId, item.chapterNumber)}
                             >
                               <RotateCcw size={12} />{' '}
@@ -558,6 +781,21 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
                               第 {item.chapterNumber} 章 · {item.title}
                             </div>
                             <div style={{ fontSize: 13, lineHeight: 1.7 }}>{item.summary}</div>
+                            {Boolean(item.keyQuotes?.length) && (
+                              <details>
+                                <summary>原文锚点</summary>
+                                <QuoteAnchors anchors={item.keyQuotes} onToggle={(index) =>
+                                  setWorkspace({
+                                    ...workspace,
+                                    recentSummaries: workspace.recentSummaries.map((summary) =>
+                                      summary.chapterNumber === item.chapterNumber
+                                        ? { ...summary, keyQuotes: toggleQuote(summary.keyQuotes, index) }
+                                        : summary,
+                                    ),
+                                  })
+                                } />
+                              </details>
+                            )}
                           </div>
                         ))}
 
@@ -650,6 +888,28 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
                       </>
                     )}
                   </div>
+                  <details style={{ marginTop: 16 }}>
+                    <summary>已归档卷志（{workspace.archivedVolumes?.length ?? 0}）</summary>
+                    {[...(workspace.archivedVolumes ?? [])].reverse().map((volume) => (
+                      <div className="codex-item" key={volume.id}>
+                        <div className="codex-item-top">
+                          <span>
+                            第 {volume.fromChapter}–{volume.toChapter} 章
+                            {volume.volumeTitle && ` · ${volume.volumeTitle}`}
+                          </span>
+                          <button
+                            type="button"
+                            className="subtle-btn compact"
+                            disabled={Boolean(conflict)}
+                            onClick={() => void handleRestoreArchive(volume.id)}
+                          >
+                            {restoringArchiveId === volume.id ? '恢复中…' : '恢复此卷'}
+                          </button>
+                        </div>
+                        <p>{volume.milestone}</p>
+                      </div>
+                    ))}
+                  </details>
                 </div>
               )}
 
@@ -657,7 +917,7 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
                 <div>
                   <div className="notebook-subhead">
                     <label className="field-label" style={{ margin: 0 }}>
-                      当前幕后耳语（下章生效，无特殊情况可留空）
+                      作者耳语（下章生效）
                     </label>
                     {workspace.whisperMd.trim() && (
                       <button
@@ -674,8 +934,14 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
                     rows={4}
                     value={workspace.whisperMd}
                     onChange={(e) => setWorkspace({ ...workspace, whisperMd: e.target.value })}
-                    placeholder="当前为空。递轻纸条或换卷时会自动生成极轻提示，也可在此手写 1~2 句方向提醒。"
+                    placeholder="可手写 1～2 句方向提醒"
                   />
+                  {workspace.autoWhisperMd?.trim() && (
+                    <div className="codex-item" style={{ marginTop: 8 }}>
+                      <span className="tag-subtle">当前自动耳语</span>
+                      <div style={{ whiteSpace: 'pre-wrap' }}>{workspace.autoWhisperMd}</div>
+                    </div>
+                  )}
 
                   {/* Reader notes queue: newest-first, > 3 auto-fold, status toggle (NEVER delete) */}
                   <div style={{ marginTop: 22 }}>
@@ -778,7 +1044,12 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
                       {visibleWhisperArchive.map((entry) => (
                         <div key={entry.id} className="codex-item completed-item">
                           <div className="codex-item-top">
-                            <span className="tag-subtle">已完成</span>
+                            <span className="tag-subtle">
+                              {entry.source === 'auto'
+                                ? entry.reason === 'auto_expired' ? '自动 · 已过期'
+                                  : entry.reason === 'auto_replaced' ? '自动 · 已替换' : '自动'
+                                : '已完成'}
+                            </span>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                               {entry.chapterNumber ? (
                                 <span style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
@@ -829,7 +1100,7 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
                   )}
                 </div>
               )}
-            </>
+            </fieldset>
           )}
         </div>
 
@@ -841,7 +1112,7 @@ export const AuthorNotebookDrawer: React.FC<Props> = ({
             type="button"
             className="accent-btn"
             style={{ padding: '8px 18px', fontSize: 13 }}
-            disabled={loading || saving || !workspace}
+            disabled={loading || busy || !hasChanges || Boolean(conflict)}
             onClick={() => void handleSave()}
           >
             {saving ? '保存中…' : '保存手记'}

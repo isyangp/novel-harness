@@ -1,4 +1,5 @@
 import type {
+  ArchivedVolumeRecord,
   ChapterNode,
   CharacterSecretDiary,
   CrewPreset,
@@ -12,9 +13,11 @@ import type {
   PresentationMode,
   ProjectDetailResponse,
   RegisteredPluginInfo,
+  RuntimeConfigPatch,
   StoryBranch,
   StoryProject,
   StoryWorkspaceSnapshot,
+  WorkspacePatch,
 } from '@novel-harness/contracts';
 
 export interface CatalogResponse {
@@ -41,13 +44,36 @@ export interface ProviderTestResponse {
   message: string;
 }
 
+export interface WorkspaceResponse {
+  branchId: string;
+  revision: number;
+  workspace: StoryWorkspaceSnapshot;
+}
+
+export class WorkspaceConflictError extends Error {
+  constructor(message: string, public readonly latest: WorkspaceResponse) {
+    super(message);
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
   });
-  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    code?: string;
+  } & Partial<WorkspaceResponse> & T;
   if (!res.ok) {
+    if (res.status === 409 && data.code === 'REVISION_CONFLICT' &&
+        data.branchId && data.revision !== undefined && data.workspace) {
+      throw new WorkspaceConflictError(data.error ?? '手记版本冲突', {
+        branchId: data.branchId,
+        revision: data.revision,
+        workspace: data.workspace,
+      });
+    }
     throw new Error(data.error || `请求失败 (${res.status})`);
   }
   return data;
@@ -258,20 +284,35 @@ export const api = {
 
   // Root Mode Only APIs
   getWorkspace: (projectId: string, branchId?: string) =>
-    request<{ branchId: string; workspace: StoryWorkspaceSnapshot }>(
+    request<WorkspaceResponse>(
       `/api/projects/${projectId}/workspace${branchId ? `?branchId=${encodeURIComponent(branchId)}` : ''}`,
     ),
 
   updateWorkspace: (
     projectId: string,
-    payload: { branchId?: string; patch: Partial<StoryWorkspaceSnapshot> },
+    payload: {
+      branchId?: string;
+      baseRevision?: number;
+      patch: WorkspacePatch;
+      deletedCodexIds?: string[];
+      deletedSummaryChapters?: number[];
+    },
   ) =>
-    request<{ branchId: string; workspace: StoryWorkspaceSnapshot; revision: number }>(
+    request<WorkspaceResponse>(
       `/api/projects/${projectId}/workspace`,
       {
         method: 'PUT',
         body: JSON.stringify(payload),
       },
+    ),
+
+  restoreWorkspaceArchive: (
+    projectId: string,
+    payload: { branchId?: string; archiveId?: string; baseRevision?: number },
+  ) =>
+    request<WorkspaceResponse & { restoredVolume: ArchivedVolumeRecord | null }>(
+      `/api/projects/${projectId}/workspace/restore-archive`,
+      { method: 'POST', body: JSON.stringify(payload) },
     ),
 
   generateActorWhisper: (projectId: string, chapterId: string) =>
@@ -290,7 +331,7 @@ export const api = {
       method: 'POST',
     }),
 
-  updateRuntimeConfig: (config: Partial<HarnessRuntimeConfig>) =>
+  updateRuntimeConfig: (config: RuntimeConfigPatch) =>
     request<{ runtimeConfig: HarnessRuntimeConfig }>('/api/runtime/config', {
       method: 'PUT',
       body: JSON.stringify(config),

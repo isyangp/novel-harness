@@ -609,7 +609,7 @@ export async function invokeOpenAICompat(
     throw new ProviderRequestError({
       category: 'config',
       retryable: false,
-      message: `Provider "${provider.name}" 尚未填写 API Key，请在 Root 模式「引擎控制台」配置或切回演示模式`,
+      message: `Provider "${provider.name}" 尚未填写 API Key，请在左侧边栏「模型接入」配置或切回演示模式`,
     });
   }
 
@@ -839,7 +839,7 @@ export async function invokeOpenAICompatStream(
     throw new ProviderRequestError({
       category: 'config',
       retryable: false,
-      message: `Provider "${provider.name}" 尚未填写 API Key，请在 Root 模式「引擎控制台」配置或切回演示模式`,
+      message: `Provider "${provider.name}" 尚未填写 API Key，请在左侧边栏「模型接入」配置或切回演示模式`,
     });
   }
 

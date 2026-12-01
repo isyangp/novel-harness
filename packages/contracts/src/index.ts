@@ -348,6 +348,7 @@ export interface VerifiedQuoteAnchor {
   quote: string;
   note?: string;
   matchMode?: 'exact' | 'normalized';
+  excludedFromPrompt?: boolean;
 }
 
 export interface ArchivedVolumeRecord {
@@ -358,6 +359,7 @@ export interface ArchivedVolumeRecord {
   milestone: string;
   transitionReason?: string;
   summaries: RecentChapterSummary[];
+  archivedCodexEntries?: Array<{ id: string; previousStatus: CodexEntry['status'] }>;
   archivedAt: string;
 }
 
@@ -369,6 +371,7 @@ export interface CodexEntry {
   summary: string;
   /** 充实记忆详情（关系、伤势/持有物、承诺与阶段状态；缺省兼容旧书） */
   detail?: string;
+  detailStale?: boolean;
   /** 经正文核对的关键原话（带章节号） */
   keyQuotes?: VerifiedQuoteAnchor[];
   alwaysActive?: boolean;
@@ -445,6 +448,21 @@ export interface WhisperArchiveEntry {
   chapterNumber?: number;
   status: 'completed';
   completedAt: string;
+  source?: 'manual' | 'auto';
+  reason?: 'manual_complete' | 'auto_expired' | 'auto_replaced';
+}
+
+export interface WorkspaceCorrectionRecord {
+  id: string;
+  targetKind: 'codex' | 'summary' | 'soul' | 'brief' | 'milestone' | 'whisper';
+  targetId?: string;
+  field: string;
+  beforeValue?: string;
+  afterValue: string;
+  actor: 'author' | 'system';
+  source: string;
+  chapterNumber?: number;
+  createdAt: string;
 }
 
 export type WorkspaceManualEditableField =
@@ -491,9 +509,30 @@ export interface StoryWorkspaceSnapshot {
   /** 冷路径记账失败待重试记录（仅记录真实失败，绝不以假模板冒充成功） */
   pendingScribeBackfill?: PendingScribeBackfillItem[];
   whisperMd: string;
+  autoWhisperMd?: string;
+  corrections?: WorkspaceCorrectionRecord[];
   /** 已标记完成的幕后耳语历史（不删除，最新优先展示并支持超 3 条折叠） */
   whisperArchive?: WhisperArchiveEntry[];
   pendingReaderNotes: PendingReaderNote[];
+}
+
+export type WorkspacePatch = Partial<Pick<StoryWorkspaceSnapshot,
+  WorkspaceManualEditableField | 'referenceBundle' | 'whisperArchive' | 'pendingReaderNotes'
+>> & {
+  codex?: Array<Pick<CodexEntry, 'id'> & Partial<CodexEntry>>;
+  recentSummaries?: Array<Pick<RecentChapterSummary, 'chapterNumber'> & Partial<RecentChapterSummary>>;
+};
+
+/** Extract the author-owned text from the effective whisper stored for existing readers. */
+export function getManualWhisper(workspace: StoryWorkspaceSnapshot): string {
+  if (!workspace.manualEditedFields?.includes('whisperMd')) return '';
+  const auto = workspace.autoWhisperMd;
+  if (!auto) return workspace.whisperMd;
+  if (workspace.whisperMd === auto) return '';
+  const suffix = `\n${auto}`;
+  return workspace.whisperMd.endsWith(suffix)
+    ? workspace.whisperMd.slice(0, -suffix.length)
+    : workspace.whisperMd;
 }
 
 export type IntakeQuestionKind = 'single' | 'multi' | 'rank' | 'text';
@@ -794,6 +833,7 @@ export interface ChapterNode {
   worldSnapshot: WorldSnapshot;
   telemetry: ChapterTelemetry;
   isPreproduced: boolean;
+  generationFingerprint?: string;
   pipelineVersion?: PipelineVersion;
   stickyNote?: WriterStickyNote;
   rawDraftWordCount?: number;
@@ -875,6 +915,10 @@ export interface HarnessRuntimeConfig {
   aiBlacklistStrictness: 'standard' | 'strict';
 }
 
+export type RuntimeConfigPatch = Omit<Partial<HarnessRuntimeConfig>, 'roleRoutes'> & {
+  roleRoutes?: Partial<HarnessRuntimeConfig['roleRoutes']>;
+};
+
 export interface CrewPreset {
   id: string;
   name: string;
@@ -906,6 +950,7 @@ export interface LookAheadJobStatus {
   afterChapterId?: string;
   targetChapterNumber: number;
   revision: number;
+  generationFingerprint?: string;
   status: 'idle' | 'queued' | 'producing' | 'ready' | 'invalidated' | 'error';
   readyChapterId?: string;
   error?: string;

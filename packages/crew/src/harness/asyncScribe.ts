@@ -276,6 +276,7 @@ export function mergeCodexUpserts(params: {
       }
       if (item.detail?.trim()) {
         match.detail = item.detail.trim();
+        match.detailStale = false;
       }
       if (cleanAliases.length > 0) {
         match.aliases = Array.from(new Set([...match.aliases, ...cleanAliases])).slice(0, 8);
@@ -362,16 +363,19 @@ export function restoreArchivedVolume(
       .trim();
   }
 
-  // Unarchive entries that were auto-archived during that volume boundary (preserving manual edits)
+  const previousStatuses = restored.archivedCodexEntries &&
+    new Map(restored.archivedCodexEntries.map(({ id, previousStatus }) => [id, previousStatus]));
   for (const entry of next.codex) {
-    if (
-      entry.status === 'archived' &&
-      !entry.manuallyEdited &&
+    if (entry.manuallyEdited) continue;
+    const legacyMatch =
       typeof entry.archivedAtChapter === 'number' &&
       entry.archivedAtChapter >= restored.fromChapter &&
-      entry.archivedAtChapter <= restored.toChapter + 1
-    ) {
-      entry.status = 'active';
+      entry.archivedAtChapter <= restored.toChapter + 1;
+    const previousStatus = previousStatuses
+      ? previousStatuses.get(entry.id)
+      : legacyMatch ? 'active' : undefined;
+    if (entry.status === 'archived' && previousStatus) {
+      entry.status = previousStatus;
       entry.archivedAtChapter = undefined;
       entry.archivedReason = undefined;
     }
@@ -943,7 +947,8 @@ ${chapterContent}
     const dynamicUserPrompt = `待折叠的第 ${firstCh}~${lastCh} 章摘要：
 ${toFold
   .map((s) => {
-    const q = s.keyQuotes?.[0] ? `（原话：「${s.keyQuotes[0].quote}」）` : '';
+    const quote = s.keyQuotes?.find((anchor) => !anchor.excludedFromPrompt);
+    const q = quote ? `（原话：「${quote.quote}」）` : '';
     return `- 第${s.chapterNumber}章《${s.title}》：${s.summary}${q}`;
   })
   .join('\n')}
@@ -988,10 +993,12 @@ ${workspace.volumeMilestonesMd || '（暂无）'}
       .join('\n');
 
     // Archive ONLY resolved or long-dormant non-core, non-manually-edited Codex entries (100% recoverable!)
+    const archivedCodexEntries: NonNullable<ArchivedVolumeRecord['archivedCodexEntries']> = [];
     const compactedCodex = archiveCodex
       ? workspace.codex.map((entry) => {
           if (entry.alwaysActive || entry.manuallyEdited) return entry;
           if (entry.status === 'resolved') {
+            archivedCodexEntries.push({ id: entry.id, previousStatus: entry.status });
             return {
               ...entry,
               status: 'archived' as const,
@@ -1003,6 +1010,7 @@ ${workspace.volumeMilestonesMd || '（暂无）'}
             entry.status === 'active' &&
             currentChapterNumber - entry.lastMentionedChapter >= 8
           ) {
+            archivedCodexEntries.push({ id: entry.id, previousStatus: entry.status });
             return {
               ...entry,
               status: 'archived' as const,
@@ -1022,6 +1030,7 @@ ${workspace.volumeMilestonesMd || '（暂无）'}
       milestone: milestoneLine,
       transitionReason: transitionReason || undefined,
       summaries: structuredClone(toFold),
+      archivedCodexEntries,
       archivedAt: new Date().toISOString(),
     };
 

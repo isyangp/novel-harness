@@ -7,7 +7,6 @@ import type {
   ChapterTelemetry,
   CharacterSecretDiary,
   CharacterState,
-  CodexEntry,
   DirectorDirective,
   EmpathyIntakeChoice,
   EmpathyIntakeSession,
@@ -18,7 +17,6 @@ import type {
   PilotBatch,
   PresentationMode,
   ProjectDetailResponse,
-  RecentChapterSummary,
   SeedCharacterSpec,
   StepTelemetry,
   StoryBranch,
@@ -26,7 +24,7 @@ import type {
   StoryProject,
   StoryWorkspaceSnapshot,
   UnpaidDebt,
-  WorkspaceManualEditableField,
+  WorkspacePatch,
   WorldSecret,
   WorldSnapshot,
 } from '@novel-harness/contracts';
@@ -42,6 +40,7 @@ import {
   getTargetRecentProseWindow,
   type RecentChapterInput,
 } from './harness/contextAssembler.js';
+import { applyWorkspacePatch } from './harness/workspaceEdits.js';
 import { directStreamWriterPlugin } from './harness/directStreamWriter.js';
 import { offstageActorPlugin } from './harness/offstageActor.js';
 import { actorSandboxPlugin } from './plugins/actorSandbox.js';
@@ -58,6 +57,20 @@ import { screenwriterPlugin } from './plugins/screenwriter.js';
 declare module '@deepseek-ai/cordis' {
   interface Context {
     storyCrew: StoryCrewOrchestrator;
+  }
+}
+
+export class WorkspaceRevisionConflictError extends Error {
+  readonly statusCode = 409;
+  readonly code = 'REVISION_CONFLICT';
+
+  constructor(
+    public readonly branchId: string,
+    public readonly currentRevision: number,
+    public readonly workspace: StoryWorkspaceSnapshot,
+  ) {
+    super('手记已更新，请合并最新版本后重新保存。');
+    this.name = 'WorkspaceRevisionConflictError';
   }
 }
 
@@ -488,6 +501,7 @@ export class StoryCrewOrchestrator extends Service {
         workspace: scribeRes.workspace,
         compactionTriggered: scribeRes.compactionTriggered,
         volumeTransitionTriggered: scribeRes.volumeTransitionTriggered,
+        chapterNumber: chapter.chapterNumber,
         signal,
       });
 
@@ -655,7 +669,7 @@ export class StoryCrewOrchestrator extends Service {
 
     // 1. Check Look-Ahead Pre-Production buffer for instant page turn!
     let preproduced: ChapterNode | null = null;
-    if (parentChapterId) {
+    if (parentChapterId && this.ctx.modelRouter.getConfig().lookAheadEnabled) {
       preproduced = this.ctx.lookAhead.claimReadyChapter(projectId, targetBranchId, parentChapterId);
     }
 
@@ -833,19 +847,25 @@ export class StoryCrewOrchestrator extends Service {
         workspace,
         compactionTriggered: false,
         volumeTransitionTriggered: false,
+        chapterNumber: activeSnap.chapterNumber,
       });
       dispatchedWorkspace = dispatched.workspace;
     } catch (err) {
       console.error('[NovelHarness v3 SubmitReaderNote Dispatcher Error - note preserved]', err);
     }
 
-    const saved = this.ctx.canon.saveWorkspaceOverride(
+    const saved = this.ctx.canon.saveWorkspaceOverrideGuarded(
       params.projectId,
       branchId,
+      revision,
       dispatchedWorkspace,
       'reader_note_dispatch',
     );
-    this.ctx.lookAhead.invalidate(params.projectId, branchId, saved.revision);
+    if (saved.ok) {
+      this.ctx.lookAhead.invalidate(params.projectId, branchId, saved.revision);
+    } else {
+      dispatchedWorkspace = saved.currentWorkspace ?? workspace;
+    }
 
     const lineage = this.ctx.canon.getChapterLineage(branchId);
     if (lineage.length > 0) {
@@ -864,38 +884,42 @@ export class StoryCrewOrchestrator extends Service {
   async getBranchWorkspace(
     projectId: string,
     branchId?: string,
-  ): Promise<{ branchId: string; workspace: StoryWorkspaceSnapshot }> {
+  ): Promise<{ branchId: string; revision: number; workspace: StoryWorkspaceSnapshot }> {
     const project = this.ctx.canon.getProject(projectId);
     if (!project) throw new Error(`项目不存在: ${projectId}`);
     const targetBranchId = branchId || project.activeBranchId;
     await this.waitForColdPath(projectId, targetBranchId);
 
-    const snap = this.ctx.canon.getActiveSnapshot(projectId, targetBranchId);
-    const workspace: StoryWorkspaceSnapshot = snap.workspace
-      ? structuredClone(snap.workspace)
-      : {
-          version: 3,
-          soulMd: project.storyBible?.emotionalSpine || project.logline || project.title,
-          codex: snap.characters.map((c) => ({
-            id: c.id,
-            category: 'character',
-            title: c.name,
-            aliases: [],
-            summary: `${c.archetype}；地点：${c.location}；状态：${c.aliveStatus}`,
-            alwaysActive: c.role === 'protagonist',
-            status: c.aliveStatus === 'dead' ? 'deceased' : 'active',
-            introducedChapter: 0,
-            lastMentionedChapter: snap.chapterNumber,
-          })),
-          volumeMilestonesMd: '',
-          recentSummaries: snap.recentSummary
-            ? [{ chapterNumber: snap.chapterNumber, title: '前情', summary: snap.recentSummary }]
-            : [],
-          whisperMd: '',
-          pendingReaderNotes: [],
-        };
+    return {
+      branchId: targetBranchId,
+      revision: this.ctx.canon.getBranchRevision(targetBranchId),
+      workspace: this.readWorkspace(project, targetBranchId),
+    };
+  }
 
-    return { branchId: targetBranchId, workspace };
+  private readWorkspace(project: StoryProject, branchId: string): StoryWorkspaceSnapshot {
+    const snap = this.ctx.canon.getActiveSnapshot(project.id, branchId);
+    return snap.workspace ?? {
+      version: 3,
+      soulMd: project.storyBible?.emotionalSpine || project.logline || project.title,
+      codex: snap.characters.map((c) => ({
+        id: c.id,
+        category: 'character',
+        title: c.name,
+        aliases: [],
+        summary: `${c.archetype}；地点：${c.location}；状态：${c.aliveStatus}`,
+        alwaysActive: c.role === 'protagonist',
+        status: c.aliveStatus === 'dead' ? 'deceased' : 'active',
+        introducedChapter: 0,
+        lastMentionedChapter: snap.chapterNumber,
+      })),
+      volumeMilestonesMd: '',
+      recentSummaries: snap.recentSummary
+        ? [{ chapterNumber: snap.chapterNumber, title: '前情', summary: snap.recentSummary }]
+        : [],
+      whisperMd: '',
+      pendingReaderNotes: [],
+    };
   }
 
   /**
@@ -907,108 +931,32 @@ export class StoryCrewOrchestrator extends Service {
   async updateBranchWorkspace(params: {
     projectId: string;
     branchId?: string;
-    patch: Partial<StoryWorkspaceSnapshot>;
+    baseRevision?: number;
+    patch: WorkspacePatch;
+    deletedCodexIds?: string[];
+    deletedSummaryChapters?: number[];
   }): Promise<{ branchId: string; workspace: StoryWorkspaceSnapshot; revision: number }> {
-    const project = this.ctx.canon.getProject(params.projectId);
-    if (!project) throw new Error(`项目不存在: ${params.projectId}`);
-    const targetBranchId = params.branchId || project.activeBranchId;
-    await this.waitForColdPath(params.projectId, targetBranchId);
-
-    const { workspace: current } = await this.getBranchWorkspace(params.projectId, targetBranchId);
-    const now = new Date().toISOString();
-
-    const currentCodexById = new Map<string, CodexEntry>(current.codex.map((e) => [e.id, e]));
-    const nextCodex: CodexEntry[] = params.patch.codex
-      ? params.patch.codex.map((incoming) => {
-          const prev = currentCodexById.get(incoming.id);
-          const changed =
-            !prev ||
-            prev.title !== incoming.title ||
-            prev.category !== incoming.category ||
-            prev.summary !== incoming.summary ||
-            (prev.detail ?? '') !== (incoming.detail ?? '') ||
-            prev.status !== incoming.status ||
-            Boolean(prev.alwaysActive) !== Boolean(incoming.alwaysActive) ||
-            JSON.stringify(prev.aliases) !== JSON.stringify(incoming.aliases) ||
-            JSON.stringify(prev.keyQuotes ?? []) !== JSON.stringify(incoming.keyQuotes ?? []);
-
-          if (incoming.manuallyEdited === false) {
-            return { ...incoming, manuallyEdited: false };
-          }
-          if (changed) {
-            return {
-              ...incoming,
-              manuallyEdited: true,
-              manualUpdatedAt: now,
-              ...(incoming.status !== 'archived'
-                ? { archivedAtChapter: undefined, archivedReason: undefined }
-                : {}),
-            };
-          }
-          return {
-            ...incoming,
-            manuallyEdited: prev?.manuallyEdited,
-            manualUpdatedAt: prev?.manualUpdatedAt,
-          };
-        })
-      : current.codex;
-
-    const currentSummaryByCh = new Map<number, RecentChapterSummary>(
-      current.recentSummaries.map((s) => [s.chapterNumber, s]),
+    const { branchId: targetBranchId, workspace: current, revision: currentRevision } =
+      await this.getBranchWorkspace(params.projectId, params.branchId);
+    const nextWorkspace = applyWorkspacePatch(
+      current,
+      params.patch,
+      params.deletedCodexIds,
+      params.deletedSummaryChapters,
     );
-    const nextSummaries: RecentChapterSummary[] = params.patch.recentSummaries
-      ? params.patch.recentSummaries.map((incoming) => {
-          const prev = currentSummaryByCh.get(incoming.chapterNumber);
-          const changed =
-            !prev ||
-            prev.title !== incoming.title ||
-            prev.summary !== incoming.summary ||
-            JSON.stringify(prev.keyQuotes ?? []) !== JSON.stringify(incoming.keyQuotes ?? []);
-          if (incoming.manuallyEdited === false) {
-            return { ...incoming, manuallyEdited: false };
-          }
-          if (changed) {
-            return { ...incoming, manuallyEdited: true };
-          }
-          return { ...incoming, manuallyEdited: prev?.manuallyEdited };
-        })
-      : current.recentSummaries;
-
-    const manualFields = new Set<WorkspaceManualEditableField>(current.manualEditedFields ?? []);
-    const trackedFields: WorkspaceManualEditableField[] = [
-      'soulMd',
-      'creativeBrief',
-      'volumeMilestonesMd',
-      'whisperMd',
-    ];
-    for (const field of trackedFields) {
-      if (params.patch[field] !== undefined && params.patch[field] !== current[field]) {
-        if (field === 'whisperMd' && !String(params.patch[field] ?? '').trim()) {
-          manualFields.delete('whisperMd');
-        } else {
-          manualFields.add(field);
-        }
-      }
-    }
-
-    const nextWorkspace: StoryWorkspaceSnapshot = {
-      ...current,
-      ...params.patch,
-      version: 3,
-      codex: nextCodex,
-      recentSummaries: nextSummaries,
-      pendingReaderNotes: params.patch.pendingReaderNotes ?? current.pendingReaderNotes,
-      archivedVolumes: params.patch.archivedVolumes ?? current.archivedVolumes,
-      manualEditedFields:
-        manualFields.size > 0 ? Array.from(manualFields) : undefined,
-    };
-
-    const { revision } = this.ctx.canon.saveWorkspaceOverride(
+    const saved = this.ctx.canon.saveWorkspaceOverrideGuarded(
       params.projectId,
       targetBranchId,
+      params.baseRevision ?? currentRevision,
       nextWorkspace,
       'root_manual_edit',
     );
+    if (!saved.ok) {
+      throw new WorkspaceRevisionConflictError(
+        targetBranchId, saved.currentRevision, saved.currentWorkspace ?? current,
+      );
+    }
+    const { revision } = saved;
     this.ctx.lookAhead.invalidate(params.projectId, targetBranchId, revision);
 
     const lineage = this.ctx.canon.getChapterLineage(targetBranchId);
@@ -1027,37 +975,41 @@ export class StoryCrewOrchestrator extends Service {
     projectId: string;
     branchId?: string;
     archiveId?: string;
+    baseRevision?: number;
   }): Promise<{
     branchId: string;
     workspace: StoryWorkspaceSnapshot;
     restoredVolume: ArchivedVolumeRecord | null;
     revision: number;
   }> {
-    const project = this.ctx.canon.getProject(params.projectId);
-    if (!project) throw new Error(`项目不存在: ${params.projectId}`);
-    const targetBranchId = params.branchId || project.activeBranchId;
-    await this.waitForColdPath(params.projectId, targetBranchId);
-
-    const { workspace: current } = await this.getBranchWorkspace(params.projectId, targetBranchId);
-    const { workspace: restoredWs, restoredVolume } = restoreArchivedVolume(
-      current,
-      params.archiveId,
-    );
+    const { branchId: targetBranchId, workspace: current, revision: currentRevision } =
+      await this.getBranchWorkspace(params.projectId, params.branchId);
+    if (params.baseRevision !== undefined && params.baseRevision !== currentRevision) {
+      throw new WorkspaceRevisionConflictError(targetBranchId, currentRevision, current);
+    }
+    const { workspace: restoredWs, restoredVolume } = restoreArchivedVolume(current, params.archiveId);
     if (!restoredVolume) {
       return {
         branchId: targetBranchId,
         workspace: current,
         restoredVolume: null,
-        revision: this.ctx.canon.getBranchRevision(targetBranchId),
+        revision: currentRevision,
       };
     }
 
-    const { revision } = this.ctx.canon.saveWorkspaceOverride(
+    const saved = this.ctx.canon.saveWorkspaceOverrideGuarded(
       params.projectId,
       targetBranchId,
+      params.baseRevision ?? currentRevision,
       restoredWs,
       'restore_archived_volume',
     );
+    if (!saved.ok) {
+      throw new WorkspaceRevisionConflictError(
+        targetBranchId, saved.currentRevision, saved.currentWorkspace ?? current,
+      );
+    }
+    const { revision } = saved;
     this.ctx.lookAhead.invalidate(params.projectId, targetBranchId, revision);
 
     const lineage = this.ctx.canon.getChapterLineage(targetBranchId);
@@ -1103,7 +1055,8 @@ export class StoryCrewOrchestrator extends Service {
     await this.waitForColdPath(params.projectId, branchId);
 
     const freshChapter = this.ctx.canon.getChapter(params.chapterId) ?? stored;
-    const { workspace: activeWorkspace } = await this.getBranchWorkspace(params.projectId, branchId);
+    const { workspace: activeWorkspace, revision: baseRevision } =
+      await this.getBranchWorkspace(params.projectId, branchId);
     const lineage = this.ctx.canon.getChapterLineage(branchId);
     const headChapter = lineage[lineage.length - 1];
     const isHistoricalChapter = Boolean(
@@ -1119,6 +1072,13 @@ export class StoryCrewOrchestrator extends Service {
       historicalBackfill: isHistoricalChapter,
       signal: params.signal,
     });
+
+    const currentRevision = this.ctx.canon.getBranchRevision(branchId);
+    if (currentRevision !== baseRevision) {
+      throw new WorkspaceRevisionConflictError(
+        branchId, currentRevision, this.readWorkspace(project, branchId),
+      );
+    }
 
     const now = new Date().toISOString();
     const cleanedBackfill = (scribeRes.workspace.pendingScribeBackfill ?? []).filter(
@@ -1198,8 +1158,12 @@ export class StoryCrewOrchestrator extends Service {
     });
 
     if (!result.fromCache && result.diaries.length > 0) {
-      freshChapter.secretDiaries = result.diaries;
-      this.ctx.canon.updateChapter(freshChapter);
+      const latest = this.ctx.canon.getChapter(freshChapter.id) ?? freshChapter;
+      latest.secretDiaries = result.diaries;
+      this.ctx.canon.updateChapter(latest);
+      if (this.ctx.canon.getBranch(latest.branchId)?.headChapterId === latest.id) {
+        this.triggerLookAhead(params.projectId, latest.branchId, latest);
+      }
       this.ctx.canon.appendEvent(
         params.projectId,
         freshChapter.branchId,
@@ -1261,6 +1225,7 @@ export class StoryCrewOrchestrator extends Service {
       secretDiaries: [],
       stickyNote: undefined,
       editorSummary: undefined,
+      generationFingerprint: undefined,
       rawDraftWordCount: undefined,
       codexActivatedIds: undefined,
       compactionTriggered: undefined,

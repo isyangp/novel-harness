@@ -545,8 +545,9 @@ describe('v3 续写「近章全文」正式流程：默认两章全文 / legacy_
       expect(promptCh4).toContain('MAIN_CH3_START_MARKER');
       expect(promptCh4).not.toContain('MAIN_CH1_START_MARKER');
 
-      // Conversely, untagged legacy preproduced row IS accepted cleanly when explicitly rolled back to `legacy_tail`!
+      // Legacy prose metadata is still accepted in legacy_tail mode when the generation fingerprint matches.
       process.env.NOVEL_HARNESS_RECENT_PROSE_MODE = 'legacy_tail';
+      kernel.ctx.storyCrew.triggerLookAhead(projectId, mainBranchId, ch4);
       await waitForLookAheadReady(kernel, projectId, mainBranchId, 5);
       const rev5 = kernel.canon.getBranchRevision(mainBranchId);
       const untaggedCh5: ChapterNode = {
@@ -556,6 +557,7 @@ describe('v3 续写「近章全文」正式流程：默认两章全文 / legacy_
         chapterNumber: 5,
         title: '第5章 兼容旧缓存章',
         isPreproduced: true,
+        generationFingerprint: kernel.router.getLookAheadGenerationFingerprint({ recentProseMode: 'legacy_tail' }),
       };
       delete untaggedCh5.recentProseMode;
       kernel.canon.savePreproducedChapter(projectId, mainBranchId, ch4.id, rev5, untaggedCh5);

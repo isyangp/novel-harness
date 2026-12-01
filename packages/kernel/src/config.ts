@@ -5,6 +5,12 @@ import type {
   RoleModelRoute,
 } from '@novel-harness/contracts';
 
+export function getActiveRecentProseMode(): 'legacy_tail' | 'recent_full' {
+  return process.env.NOVEL_HARNESS_RECENT_PROSE_MODE?.trim().toLowerCase() === 'legacy_tail'
+    ? 'legacy_tail'
+    : 'recent_full';
+}
+
 export const ALL_CREW_ROLES: CrewRole[] = [
   'empathy_intake',
   'prose_renderer',

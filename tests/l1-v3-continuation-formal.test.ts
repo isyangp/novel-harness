@@ -407,6 +407,7 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
         chapterNumber: 9,
         title: '第9章 错误2章窗口缓存',
         isPreproduced: true,
+        generationFingerprint: kernel.router.getLookAheadGenerationFingerprint(),
         recentProseMode: 'recent_full',
         recentProseWindowChapters: 2,
       };
@@ -445,8 +446,11 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
       ]);
       // Restored summaries kept their verified quotes intact!
       expect(restored.workspace.recentSummaries[0].keyQuotes?.[0]?.quote).toContain('第1章的关隘风声');
-      // Auto-archived Codex entry from Volume 1 was also reactivated!
-      expect(restored.workspace.codex.find((c) => c.title === '旧城驿卒')?.status).toBe('active');
+      expect(wsAfter8.archivedVolumes![0].archivedCodexEntries).toContainEqual({
+        id: wsAfter8.codex.find((c) => c.title === '旧城驿卒')!.id,
+        previousStatus: 'resolved',
+      });
+      expect(restored.workspace.codex.find((c) => c.title === '旧城驿卒')?.status).toBe('resolved');
     } finally {
       await kernel.stop();
     }
@@ -614,6 +618,11 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
         manuallyEdited: false,
       };
 
+      // Seed the verified historical anchor through Canon, as the notebook only edits its exclusion flag.
+      kernel.canon.saveWorkspaceOverride(projectId, branchId, {
+        ...initWs,
+        codex: [...initWs.codex, archivedOldNpc],
+      });
       await kernel.ctx.storyCrew.updateBranchWorkspace({
         projectId,
         branchId,
@@ -1610,9 +1619,8 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
     await kernel.ctx.plugin(storyCrewBundlePlugin);
     await kernel.start();
     try {
-      process.env.NOVEL_HARNESS_WRITER_CONTEXT_BUDGET_TOKENS = '8600';
-      const chBody = '狭巷雨夜刀光闪过，主角侧身避开劈砍，短刀格挡擦出火星，血珠沿刀背滴落青石板。'.repeat(68);
-      const assembledTight = kernel.ctx.contextAssembler.assemble({
+      const chBody = '狭巷雨夜刀光闪过，主角侧身避开劈砍，短刀格挡擦出火星，血珠沿刀背滴落青石板。'.repeat(72);
+      const contextInput = {
         bookTitle: '预算护栏测试',
         nextChapterNumber: 3,
         workspace: {
@@ -1627,14 +1635,29 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
           { chapterNumber: 1, title: '第1章', content: `CH1_START ${chBody} CH1_END` },
           { chapterNumber: 2, title: '第2章', content: `CH2_START ${chBody} CH2_END` },
         ],
-      });
-      // Both full chapters MUST be preserved rather than evicted by reference bundle!
-      expect(assembledTight.dynamicUserPrompt).toContain('CH1_START');
-      expect(assembledTight.dynamicUserPrompt).toContain('CH2_START');
-      const estTokens = Math.ceil(
-        (assembledTight.stablePrefixPrompt.length + assembledTight.dynamicUserPrompt.length) / 1.4,
-      );
-      expect(estTokens + 4400).toBeLessThanOrEqual(8600);
+      };
+      const assemble = (budget: number) => {
+        process.env.NOVEL_HARNESS_WRITER_CONTEXT_BUDGET_TOKENS = String(budget);
+        return kernel.ctx.contextAssembler.assemble(contextInput);
+      };
+      const totalWithOutput = (assembled: ReturnType<typeof assemble>) =>
+        Math.ceil((assembled.stablePrefixPrompt.length + assembled.dynamicUserPrompt.length) / 1.4) + 4400;
+
+      expect(assemble(16_384).dynamicUserPrompt).toContain('现代都市武侠语感整篇节选');
+      const tightBudget = 9_700;
+      const tight = assemble(tightBudget);
+      for (const marker of ['CH1_START', 'CH1_END', 'CH2_START', 'CH2_END']) {
+        expect(tight.dynamicUserPrompt).toContain(marker);
+      }
+      expect(tight.slices.some((slice) => slice.slot === 'reference_pack')).toBe(false);
+      expect(totalWithOutput(tight)).toBeLessThanOrEqual(tightBudget);
+
+      expect(totalWithOutput(tight)).toBeGreaterThan(8_600);
+      const ultraTight = assemble(8_600);
+      expect(ultraTight.dynamicUserPrompt).not.toContain('CH1_START');
+      expect(ultraTight.dynamicUserPrompt).toContain('CH2_START');
+      expect(ultraTight.dynamicUserPrompt).toContain('CH2_END');
+      expect(totalWithOutput(ultraTight)).toBeLessThanOrEqual(8_600);
     } finally {
       await kernel.stop();
     }

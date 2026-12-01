@@ -54,6 +54,7 @@ export {
 export {
   storyCrewBundlePlugin,
   StoryCrewOrchestrator,
+  WorkspaceRevisionConflictError,
 } from './orchestrator.js';
 export { actorSandboxPlugin, ActorSandboxService } from './plugins/actorSandbox.js';
 export { directorPlugin, DirectorService, type ChapterBeatPlan } from './plugins/director.js';

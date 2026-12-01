@@ -6,6 +6,7 @@ import type {
   ProjectDetailResponse,
   ProviderEndpointConfig,
   RegisteredPluginInfo,
+  RuntimeConfigPatch,
 } from '@novel-harness/contracts';
 import { Check, HelpCircle, X } from 'lucide-react';
 import { api } from '../api';
@@ -68,6 +69,28 @@ const THREE_GIANTS_EXAMPLES = [
   },
 ];
 
+function BookTelemetry({ detail }: { detail: ProjectDetailResponse | null | undefined }) {
+  if (!detail?.chapters.length) return null;
+  const { chapters } = detail;
+  const totalCost = chapters.reduce((sum, chapter) => sum + (chapter.telemetry?.totalCostCnyEst ?? 0), 0);
+  const avgCache = Math.round(
+    chapters.reduce((sum, chapter) => sum + (chapter.telemetry?.prefixCacheHitRate ?? 0), 0) /
+      chapters.length * 100,
+  );
+  return (
+    <div className="codex-item" style={{ marginBottom: 16 }}>
+      <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 8 }}>
+        《{detail.project.title}》实测遥测（{chapters.length} 章）
+      </div>
+      <div style={{ display: 'flex', gap: 18, fontSize: 12, color: 'var(--ink-secondary)' }}>
+        <span>累计预估花费：¥{totalCost.toFixed(4)}</span>
+        <span>均章：¥{(totalCost / chapters.length).toFixed(4)}</span>
+        <span>前缀缓存命中率：{avgCache}%</span>
+      </div>
+    </div>
+  );
+}
+
 export const StudioConsoleModal: React.FC<Props> = ({
   mode,
   config,
@@ -120,10 +143,22 @@ export const StudioConsoleModal: React.FC<Props> = ({
     }));
   };
 
+  const saveDraft = async () => {
+    const roleRoutes: RuntimeConfigPatch['roleRoutes'] = {};
+    for (const role of Object.keys(draft.roleRoutes) as CrewRole[]) {
+      if (JSON.stringify(draft.roleRoutes[role]) !== JSON.stringify(config.roleRoutes[role])) {
+        roleRoutes[role] = draft.roleRoutes[role];
+      }
+    }
+    const { runtimeConfig } = await api.updateRuntimeConfig({ ...draft, roleRoutes });
+    setDraft(runtimeConfig);
+    onConfigUpdated(runtimeConfig);
+  };
+
   const handleQuickSwitch = async (providerId: string) => {
     setSaving(true);
     try {
-      await api.updateRuntimeConfig(draft);
+      await saveDraft();
       const target = draft.providers.find((p) => p.id === providerId);
       const res = await api.switchProvider(providerId, target?.defaultModel);
       setDraft(res.runtimeConfig);
@@ -139,9 +174,7 @@ export const StudioConsoleModal: React.FC<Props> = ({
   const handleSaveAll = async () => {
     setSaving(true);
     try {
-      const res = await api.updateRuntimeConfig(draft);
-      setDraft(res.runtimeConfig);
-      onConfigUpdated(res.runtimeConfig);
+      await saveDraft();
       onNotify(mode === 'models' ? '模型接入配置已保存并生效' : '引擎高级配置已热生效');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '保存失败');
@@ -153,7 +186,7 @@ export const StudioConsoleModal: React.FC<Props> = ({
   const handleTest = async (providerId: string) => {
     setTestingId(providerId);
     try {
-      await api.updateRuntimeConfig(draft);
+      await saveDraft();
       const res = await api.testProvider(providerId);
       setTestResults((prev) => ({
         ...prev,
@@ -168,17 +201,6 @@ export const StudioConsoleModal: React.FC<Props> = ({
       setTestingId(null);
     }
   };
-
-  const chapters = activeDetail?.chapters ?? [];
-  const totalCost = chapters.reduce((s, c) => s + (c.telemetry?.totalCostCnyEst ?? 0), 0);
-  const avgCache =
-    chapters.length > 0
-      ? Math.round(
-          (chapters.reduce((s, c) => s + (c.telemetry?.prefixCacheHitRate ?? 0), 0) /
-            chapters.length) *
-            100,
-        )
-      : 0;
 
   return (
     <div
@@ -566,18 +588,7 @@ export const StudioConsoleModal: React.FC<Props> = ({
 
           {mode === 'advanced' && tab === 'telemetry' && (
             <div>
-              {activeDetail && chapters.length > 0 && (
-                <div className="codex-item" style={{ marginBottom: 16 }}>
-                  <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 8 }}>
-                    《{activeDetail.project.title}》实测遥测（{chapters.length} 章）
-                  </div>
-                  <div style={{ display: 'flex', gap: 18, fontSize: 12, color: 'var(--ink-secondary)' }}>
-                    <span>累计预估花费：¥{totalCost.toFixed(4)}</span>
-                    <span>均章：¥{(totalCost / Math.max(1, chapters.length)).toFixed(4)}</span>
-                    <span>前缀缓存命中率：{avgCache}%</span>
-                  </div>
-                </div>
-              )}
+              <BookTelemetry detail={activeDetail} />
 
               <label className="field-label">已挂载 Cordis 内核与扩展插件</label>
               {plugins.map((pl) => (

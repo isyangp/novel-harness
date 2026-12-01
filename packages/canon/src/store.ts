@@ -474,9 +474,19 @@ export class CanonStore {
    * and Root on-demand actor-whisper caching without mutating ancestor chapters or other branches).
    */
   updateChapter(chapter: ChapterNode): void {
-    this.db
-      .prepare('UPDATE chapters SET data_json = ? WHERE id = ?')
-      .run(JSON.stringify(chapter), chapter.id);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare('UPDATE chapters SET data_json = ? WHERE id = ?')
+        .run(JSON.stringify(chapter), chapter.id);
+      if (this.getBranch(chapter.branchId)?.headChapterId === chapter.id) {
+        this.bumpBranchRevision(chapter.branchId);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   appendChapter(chapter: ChapterNode): void {
@@ -512,6 +522,7 @@ export class CanonStore {
       const bakedBeatIds = new Set(chapter.worldSnapshot.futureBeats.map((b) => b.id));
       overlay.futureBeats = overlay.futureBeats.filter((b) => !bakedBeatIds.has(b.id));
       this.saveBranchOverlay(chapter.branchId, overlay);
+      this.bumpBranchRevision(chapter.branchId);
 
       this.appendEventInternal(
         chapter.projectId,
@@ -565,6 +576,7 @@ export class CanonStore {
       overlay.pendingDirectives = [];
       overlay.characterPatches = {};
       this.saveBranchOverlay(branchId, overlay);
+      this.bumpBranchRevision(branchId);
 
       this.appendEventInternal(
         newChapter.projectId,
@@ -774,6 +786,34 @@ export class CanonStore {
     return { revision, snapshot };
   }
 
+  saveWorkspaceOverrideGuarded(
+    projectId: string,
+    branchId: string,
+    expectedBaseRevision: number | undefined,
+    workspace: StoryWorkspaceSnapshot,
+    reason = 'manual_edit',
+  ): { ok: true; revision: number } | {
+    ok: false;
+    currentRevision: number;
+    currentWorkspace: StoryWorkspaceSnapshot | undefined;
+  } {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const currentRevision = this.getBranchRevision(branchId);
+      if (expectedBaseRevision !== undefined && expectedBaseRevision !== currentRevision) {
+        const currentWorkspace = this.getActiveSnapshot(projectId, branchId).workspace;
+        this.db.exec('ROLLBACK');
+        return { ok: false, currentRevision, currentWorkspace };
+      }
+      const { revision } = this.saveWorkspaceOverride(projectId, branchId, workspace, reason);
+      this.db.exec('COMMIT');
+      return { ok: true, revision };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   /**
    * v3.0 Reader light-note gravity queue: adds a gentle note to the branch workspace
    * without mutating any other branch, bumps revision, and invalidates stale LookAhead.
@@ -856,6 +896,10 @@ export class CanonStore {
 
   clearPreproducedChapters(branchId: string): void {
     this.db.prepare('DELETE FROM preproduced_chapters WHERE branch_id = ?').run(branchId);
+  }
+
+  clearAllPreproducedChapters(): void {
+    this.db.exec('DELETE FROM preproduced_chapters');
   }
 
   // ---------- Events ----------

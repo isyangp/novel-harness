@@ -6,7 +6,8 @@ import type {
   ContextSlot,
   StoryWorkspaceSnapshot,
 } from '@novel-harness/contracts';
-import '@novel-harness/kernel';
+import { getActiveRecentProseMode } from '@novel-harness/kernel';
+export { getActiveRecentProseMode } from '@novel-harness/kernel';
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -156,16 +157,6 @@ function formatRecentChapterBlock(ch: RecentChapterInput): string {
 }
 
 /**
- * Formal v3 default is `recent_full` (up to 2 full recent chapters with dynamic budget fallback).
- * Explicit rollback switch: `NOVEL_HARNESS_RECENT_PROSE_MODE=legacy_tail` reproduces the 1800-char baseline.
- */
-export function getActiveRecentProseMode(): RecentProseMode {
-  return process.env.NOVEL_HARNESS_RECENT_PROSE_MODE?.trim().toLowerCase() === 'legacy_tail'
-    ? 'legacy_tail'
-    : 'recent_full';
-}
-
-/**
  * Normal continuation reads up to 2 full recent chapters; after a model-judged volume transition,
  * the immediately following chapter narrows to 1 chapter so the writer shifts cleanly into the new volume.
  */
@@ -270,11 +261,12 @@ function formatCodexEntryForPrompt(entry: CodexEntry): string {
           ? '[旧档唤回]'
           : '';
   const lines = [`- [${CATEGORY_LABEL[entry.category]}] ${entry.title}${aliasText}${statusTag}：${entry.summary}`];
-  if (entry.detail?.trim()) {
+  if (!entry.detailStale && entry.detail?.trim()) {
     lines.push(`  细节：${entry.detail.trim()}`);
   }
-  if (entry.keyQuotes && entry.keyQuotes.length > 0) {
-    const quoteText = entry.keyQuotes
+  const quotes = entry.keyQuotes?.filter((q) => !q.excludedFromPrompt);
+  if (quotes?.length) {
+    const quoteText = quotes
       .slice(-2)
       .map((q) => `[第${q.chapterNumber}章]「${q.quote}」`)
       .join('；');
@@ -1055,9 +1047,10 @@ export class ContextAssemblerService extends Service {
     if (workspace.recentSummaries.length > 0) {
       const recentLines = workspace.recentSummaries
         .map((s) => {
+          const quotes = s.keyQuotes?.filter((q) => !q.excludedFromPrompt);
           const quotesText =
-            s.keyQuotes && s.keyQuotes.length > 0
-              ? `（关键原话：${s.keyQuotes
+            quotes?.length
+              ? `（关键原话：${quotes
                   .slice(0, 2)
                   .map((q) => `[第${q.chapterNumber}章]「${q.quote}」`)
                   .join('；')}）`

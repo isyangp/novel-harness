@@ -1,5 +1,6 @@
 import { Context } from '@deepseek-ai/cordis';
 import { CanonStore } from '@novel-harness/canon';
+import { getActiveRecentProseMode } from './config.js';
 import { LookAheadQueueService } from './lookahead.js';
 import { PluginRegistryService } from './registry.js';
 import { ModelRouterService } from './router.js';
@@ -34,6 +35,9 @@ export class NovelHarnessKernel {
     this.registry = new PluginRegistryService(this.ctx);
     this.router = new ModelRouterService(this.ctx, this.canon);
     this.lookAhead = new LookAheadQueueService(this.ctx, this.canon);
+    this.lookAhead.setFingerprintResolver(() =>
+      this.router.getLookAheadGenerationFingerprint({ recentProseMode: getActiveRecentProseMode() }),
+    );
 
     this.registry.register({
       id: 'kernel-cordis-core',

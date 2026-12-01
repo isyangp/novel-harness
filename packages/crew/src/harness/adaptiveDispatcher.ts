@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { Context, Service } from '@deepseek-ai/cordis';
-import type {
-  StepTelemetry,
-  StoryWorkspaceSnapshot,
+import {
+  getManualWhisper,
+  type StepTelemetry,
+  type StoryWorkspaceSnapshot,
 } from '@novel-harness/contracts';
 import '@novel-harness/kernel';
 
@@ -83,6 +85,7 @@ export class AdaptiveDispatcherService extends Service {
     workspace: StoryWorkspaceSnapshot;
     compactionTriggered: boolean;
     volumeTransitionTriggered?: boolean;
+    chapterNumber?: number;
     signal?: AbortSignal;
   }): Promise<AdaptiveDispatchResult> {
     const {
@@ -90,6 +93,7 @@ export class AdaptiveDispatcherService extends Service {
       workspace,
       compactionTriggered,
       volumeTransitionTriggered,
+      chapterNumber = workspace.recentSummaries.at(-1)?.chapterNumber,
       signal,
     } = params;
     const nextWorkspace = structuredClone(workspace);
@@ -99,17 +103,29 @@ export class AdaptiveDispatcherService extends Service {
       volumeTransitionTriggered,
     });
 
-    const manualWhisper =
-      nextWorkspace.manualEditedFields?.includes('whisperMd') &&
-      nextWorkspace.whisperMd.trim().length > 0
-        ? nextWorkspace.whisperMd.trim()
-        : '';
+    const manualWhisper = getManualWhisper(workspace);
+    const previousAuto = (workspace.autoWhisperMd ??
+      (workspace.manualEditedFields?.includes('whisperMd') ? '' : workspace.whisperMd)).trim();
+    const updateAutoWhisper = (autoWhisper: string) => {
+      const archive = nextWorkspace.whisperArchive ?? [];
+      if (previousAuto && previousAuto !== autoWhisper &&
+          archive.find((entry) => entry.source === 'auto')?.content !== previousAuto) {
+        nextWorkspace.whisperArchive = [{
+          id: randomUUID(),
+          content: previousAuto,
+          chapterNumber,
+          status: 'completed',
+          completedAt: new Date().toISOString(),
+          source: 'auto',
+          reason: autoWhisper ? 'auto_replaced' : 'auto_expired',
+        }, ...archive];
+      }
+      nextWorkspace.autoWhisperMd = autoWhisper || undefined;
+      nextWorkspace.whisperMd = [manualWhisper, autoWhisper].filter(Boolean).join('\n');
+    };
 
     if (!evalResult.shouldTrigger) {
-      // Manual-edit precedence: preserve hand-written whisper; only clear stale auto-generated whisper.
-      if (!manualWhisper) {
-        nextWorkspace.whisperMd = '';
-      }
+      updateAutoWhisper('');
       return {
         triggered: false,
         reasons: [],
@@ -197,12 +213,7 @@ ${nextWorkspace.volumeMilestonesMd ? `卷志里程碑：\n${nextWorkspace.volume
           .trim()
           .slice(0, 260);
 
-    // Preserve author's manual whisper at the top if present instead of clobbering it
-    nextWorkspace.whisperMd = manualWhisper
-      ? manualWhisper.includes(generatedWhisper)
-        ? manualWhisper
-        : `${manualWhisper}\n${generatedWhisper}`
-      : generatedWhisper;
+    updateAutoWhisper(generatedWhisper === manualWhisper ? '' : generatedWhisper);
 
     return {
       triggered: true,

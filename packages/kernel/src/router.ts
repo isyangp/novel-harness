@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import { Context, Service } from '@deepseek-ai/cordis';
 import type { CanonStore } from '@novel-harness/canon';
 import type {
   CrewRole,
   HarnessRuntimeConfig,
   ModelProviderType,
+  RuntimeConfigPatch,
 } from '@novel-harness/contracts';
 import { createDefaultHarnessConfig } from './config.js';
 import {
@@ -95,7 +97,7 @@ export class ModelRouterService extends Service {
     return copy;
   }
 
-  updateConfig(patch: Partial<HarnessRuntimeConfig>): HarnessRuntimeConfig {
+  updateConfig(patch: RuntimeConfigPatch): HarnessRuntimeConfig {
     const next = structuredClone(this.config);
 
     if (patch.activeMode) next.activeMode = patch.activeMode;
@@ -113,6 +115,9 @@ export class ModelRouterService extends Service {
 
     if (patch.providers) {
       for (const incoming of patch.providers) {
+        if (typeof incoming.id !== 'string' || !incoming.id.trim()) {
+          throw new Error('模型后端必须有有效的 ID');
+        }
         const idx = next.providers.findIndex((p) => p.id === incoming.id);
         if (idx >= 0) {
           const prev = next.providers[idx];
@@ -121,6 +126,19 @@ export class ModelRouterService extends Service {
           const resolvedKey =
             incomingKey && incomingKey.includes('••••') ? prev.apiKey : incomingKey ?? prev.apiKey;
           next.providers[idx] = { ...prev, ...incoming, apiKey: resolvedKey };
+          const nextDefault = next.providers[idx].defaultModel;
+          if (nextDefault?.trim() && nextDefault !== prev.defaultModel) {
+            for (const role of Object.keys(next.roleRoutes) as CrewRole[]) {
+              const route = next.roleRoutes[role];
+              if (
+                !Object.hasOwn(patch.roleRoutes ?? {}, role) &&
+                route?.providerId?.trim() === prev.id &&
+                (!route.model?.trim() || route.model === prev.defaultModel)
+              ) {
+                route.model = nextDefault;
+              }
+            }
+          }
         } else {
           next.providers.push(incoming);
         }
@@ -134,9 +152,50 @@ export class ModelRouterService extends Service {
       };
     }
 
+    const providerTypes: ModelProviderType[] = ['standin', 'openai_compat', 'dsh_sdk', 'agent_bridge'];
+    if (
+      !providerTypes.includes(next.activeMode) ||
+      (next.pipelineVersion !== undefined && !['v1', 'v2', 'v3'].includes(next.pipelineVersion)) ||
+      (next.activeProfile !== undefined &&
+        !['webnovel-flow', 'literary-polish', 'legacy-v2'].includes(next.activeProfile)) ||
+      !['standard', 'strict'].includes(next.aiBlacklistStrictness) ||
+      next.providers.some((p) => !providerTypes.includes(p.type) || typeof p.defaultModel !== 'string') ||
+      !Number.isFinite(next.maxNgRetries) ||
+      Object.values(next.roleRoutes).some((route) => route && (
+        typeof route !== 'object' ||
+        (route.providerId !== undefined && typeof route.providerId !== 'string') ||
+        (route.model !== undefined && typeof route.model !== 'string') ||
+        (route.temperature !== undefined && !Number.isFinite(route.temperature))
+      ))
+    ) {
+      throw new Error('运行配置包含无效的值');
+    }
+    this.store?.saveRuntimeConfig(next);
     this.config = next;
-    this.store?.saveRuntimeConfig(this.config);
     return this.getConfig();
+  }
+
+  getLookAheadGenerationFingerprint(extra?: { recentProseMode?: string }): string {
+    const roles = ['prose_renderer', 'async_scribe', 'adaptive_dispatcher'] as const;
+    const routes = roles.map((role) => {
+      try {
+        const { providerId, providerType, model, temperature } = this.getRouteForRole(role);
+        const provider = this.config.providers.find((p) => p.id === providerId);
+        return { providerId, providerType, baseUrl: provider?.baseUrl, model, temperature };
+      } catch (err) {
+        if (!(err instanceof ProviderRequestError)) throw err;
+        return `unconfigured:${this.config.roleRoutes[role]?.providerId ?? ''}`;
+      }
+    });
+    return createHash('sha256')
+      .update(JSON.stringify([
+        this.config.activeProfile,
+        this.config.pipelineVersion,
+        this.config.aiBlacklistStrictness,
+        extra?.recentProseMode ?? 'recent_full',
+        routes,
+      ]))
+      .digest('hex');
   }
 
   /**
