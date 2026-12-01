@@ -1404,12 +1404,17 @@ async function runAntigravityCli(params: {
   const startedAt = Date.now();
   const sandboxDir = ensureIsolatedSandboxDir();
   const modelArg = normalizeLocalModelParam(model, ['default', 'antigravity-default', 'auto']);
-  const effort = req.pluginId === 'kernel.healthcheck' ? 'low' : provider.reasoningEffort;
+  const modelPinsEffort = Boolean(
+    modelArg && /(?:^|-)(?:low|medium|high|xhigh|max)$/i.test(modelArg),
+  );
+  const rawEffort = req.pluginId === 'kernel.healthcheck' ? 'low' : provider.reasoningEffort;
+  const effort = modelPinsEffort ? undefined : rawEffort;
   const guardedSystemPrompt = buildLocalAgentSystemGuard(req.stablePrefixPrompt, req.jsonMode);
   const combinedPrompt = `${guardedSystemPrompt}\n\n---\n\n${req.dynamicUserPrompt}`;
   const timeouts = resolveTimeoutConfig(req, isStream, options);
 
   // SECURITY: Never pass --dangerously-skip-permissions or write-approving --mode flags!
+  // Also override session-only settings to strict/default mode so user's global auto settings cannot auto-run tools.
   const args = [
     '--input-format',
     'stream-json',
@@ -1417,6 +1422,8 @@ async function runAntigravityCli(params: {
     'stream-json',
     '--disable-slash-commands',
     '--sandbox',
+    '--settings',
+    JSON.stringify({ toolPermission: 'strict', agentMode: '' }),
     ...(modelArg ? ['--model', modelArg] : []),
     ...(effort ? ['--effort', effort] : []),
   ];
@@ -1934,7 +1941,9 @@ export const antigravityLocalRuntimeAdapter: LocalRuntimeAdapter = {
       const cli = resolveAgyCliBinary(provider);
       if (cli.binaryPath) {
         const ver = await runQuickCommand(cli.binaryPath, ['--version']);
-        const version = (ver.stdout || ver.stderr).split('\n')[0]?.trim() || undefined;
+        const rawVersion = (ver.stdout || ver.stderr).split('\n')[0]?.trim() || undefined;
+        const version =
+          rawVersion && !/^agy\b/i.test(rawVersion) ? `agy ${rawVersion}` : rawVersion;
         return {
           providerId: provider.id,
           providerType: 'antigravity_local',

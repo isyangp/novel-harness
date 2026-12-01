@@ -185,7 +185,7 @@ export function resolveWriterContextBudgetTokens(
   ) {
     return 32768;
   }
-  return /^(?:deepseek|gpt-4o|gpt-4\.1|gpt-[56]|o[134]|gemini(?:-(?:1\.5|[234]|pro|flash|exp))?|antigravity|agy|codex|claude-(?:(?:haiku|opus|sonnet)-)?[34])(?:[.:-]|$)|^qwen(?:[\d.:-]|$)|^(?:pro|flash(?:[_-]lite)?)$/.test(model)
+  return /^(?:deepseek|gpt-4o|gpt-4\.1|gpt-[56]|o[134]|gemini(?:-(?:1\.5|[234]|pro|flash|exp))?|antigravity|agy|codex|claude-(?:(?:haiku|opus|sonnet)-)?[3-9])(?:[.:-]|$)|^qwen(?:[\d.:-]|$)|^(?:pro|flash(?:[_-]lite)?)$/.test(model)
     ? 32768
     : CONSERVATIVE_UNKNOWN_WINDOW_TOKENS;
 }

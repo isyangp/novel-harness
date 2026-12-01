@@ -497,10 +497,38 @@ describe('V3.7 Local Subscription Agent Runtimes (Codex / Antigravity / dsh)', (
       expect(audit.args).toContain('--output-format');
       expect(audit.args).toContain('--disable-slash-commands');
       expect(audit.args).toContain('--sandbox');
+      expect(audit.args).toContain('--settings');
+      const settingsIdx = audit.args.indexOf('--settings');
+      expect(JSON.parse(audit.args[settingsIdx + 1])).toEqual({
+        toolPermission: 'strict',
+        agentMode: '',
+      });
       // Security guarantee: NEVER pass --dangerously-skip-permissions or write modes
       expect(audit.args).not.toContain('--dangerously-skip-permissions');
       expect(audit.args).not.toContain('--mode');
       expect(fs.realpathSync(audit.cwd)).toBe(fs.realpathSync(ensureIsolatedSandboxDir()));
+
+      // Effort-suffix conflict guard: model "gemini-4-neon-high" must NOT also pass "--effort"
+      kernel.router.updateConfig({
+        providers: [
+          {
+            id: 'antigravity_local',
+            name: 'Antigravity',
+            type: 'antigravity_local',
+            defaultModel: 'gemini-4-neon-high',
+            binaryPath: mockAgyCli,
+            runtimeMode: 'cli',
+            reasoningEffort: 'low',
+            enabled: true,
+          },
+        ],
+      });
+      const probeWithEffortSuffix = await kernel.router.testProviderConnection('antigravity_local');
+      expect(probeWithEffortSuffix.ok).toBe(true);
+      const suffixAudit = JSON.parse(fs.readFileSync(auditFile, 'utf8'));
+      expect(suffixAudit.args).toContain('--model');
+      expect(suffixAudit.args).toContain('gemini-4-neon-high');
+      expect(suffixAudit.args).not.toContain('--effort');
 
       // Auth failure classification
       await expect(

@@ -21,7 +21,7 @@ function isLocalSubscriptionType(type: ModelProviderType): boolean {
 
 function getLocalModelPlaceholder(type: ModelProviderType): string {
   if (type === 'antigravity_local') {
-    return 'antigravity-default（或填 pro / flash / gemini-3.6-pro）';
+    return 'antigravity-default（使用本机默认，或填 gemini-4-neon / gemini-4-carbon / claude-sonnet-5-5）';
   }
   if (type === 'codex_cli') {
     return 'codex-default（使用本机默认，或填具体模型名）';
