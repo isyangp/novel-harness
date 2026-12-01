@@ -57,7 +57,7 @@ npm run build
 NOVEL_HARNESS_REFERENCE_ONLINE=0 npm test
 ```
 
-全量回归通过 **68/69**。已知失败在续写上下文预算较紧时复现，表现为缺少更早的一章原文。[续写回归用例](tests/l1-v3-continuation-formal.test.ts#L1632)
+全量回归通过 **124/124**（16 套测试全绿）。
 
 开始迭代前请阅读 [版本迭代注意事项](AGENTS.md)。设计和未完成项见 [V3 蓝图](docs/NOVEL_HARNESS_V3_BLUEPRINT.md)、[交接文档](docs/HANDOFF_V3_CURRENT.md)和[架构设计](docs/RFC_ARCHITECTURE.md)。
 
@@ -69,6 +69,8 @@ NOVEL_HARNESS_REFERENCE_ONLINE=0 npm test
 | `7745612` | 本轮 V3 改动前的对照版 |
 | `8ec18f5` | 当前 V3 的 UI 修复前基线 |
 | `fabee19` | 已验收的三处 UI 修复 |
+| `faf4dc7` | V3.5 稳态修复（预拍指纹失效、手记并发锁与防撕裂、自动耳语归档、紧预算拆测） |
+| `f2ebeda` | V3.5 科学写作流升级（多源书目消歧检索、动态脱敏试音样带、按模型上下文预算、两阶段记账与软冷却） |
 
 旧版可以从 Git 导出到独立目录，构建后用 `3502` 端口和独立书库对照，当前测试版可用 `3503`。以下命令从仓库根目录执行，并要求 `3502` 空闲。
 
