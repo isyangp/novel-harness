@@ -4,14 +4,21 @@ import type { CanonStore } from '@novel-harness/canon';
 import type {
   CrewRole,
   HarnessRuntimeConfig,
+  LocalRuntimeDetectionStatus,
+  LocalRuntimeMode,
+  LocalRuntimeReasoningEffort,
   ModelProviderType,
   RuntimeConfigPatch,
 } from '@novel-harness/contracts';
 import { createDefaultHarnessConfig } from './config.js';
 import {
+  detectAllLocalRuntimes,
+  getLocalRuntimeAdapter,
+  isLocalRuntimeProviderType,
+} from './localRuntimes.js';
+import {
   buildStandInResult,
   invokeAgentBridge,
-  invokeDshSdk,
   invokeOpenAICompat,
   invokeOpenAICompatStream,
   PrefixCacheTracker,
@@ -152,14 +159,31 @@ export class ModelRouterService extends Service {
       };
     }
 
-    const providerTypes: ModelProviderType[] = ['standin', 'openai_compat', 'dsh_sdk', 'agent_bridge'];
+    const providerTypes: ModelProviderType[] = [
+      'standin',
+      'openai_compat',
+      'dsh_sdk',
+      'codex_cli',
+      'antigravity_local',
+      'agent_bridge',
+    ];
+    const validEfforts: LocalRuntimeReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
+    const validRuntimeModes: LocalRuntimeMode[] = ['auto', 'cli', 'app_server', 'sdk_sidecar'];
     if (
       !providerTypes.includes(next.activeMode) ||
       (next.pipelineVersion !== undefined && !['v1', 'v2', 'v3'].includes(next.pipelineVersion)) ||
       (next.activeProfile !== undefined &&
         !['webnovel-flow', 'literary-polish', 'legacy-v2'].includes(next.activeProfile)) ||
       !['standard', 'strict'].includes(next.aiBlacklistStrictness) ||
-      next.providers.some((p) => !providerTypes.includes(p.type) || typeof p.defaultModel !== 'string') ||
+      next.providers.some(
+        (p) =>
+          !providerTypes.includes(p.type) ||
+          typeof p.defaultModel !== 'string' ||
+          (p.binaryPath !== undefined && typeof p.binaryPath !== 'string') ||
+          (p.dshProfile !== undefined && typeof p.dshProfile !== 'string') ||
+          (p.reasoningEffort !== undefined && !validEfforts.includes(p.reasoningEffort)) ||
+          (p.runtimeMode !== undefined && !validRuntimeModes.includes(p.runtimeMode)),
+      ) ||
       !Number.isFinite(next.maxNgRetries) ||
       Object.values(next.roleRoutes).some((route) => route && (
         typeof route !== 'object' ||
@@ -181,7 +205,17 @@ export class ModelRouterService extends Service {
       try {
         const { providerId, providerType, model, temperature } = this.getRouteForRole(role);
         const provider = this.config.providers.find((p) => p.id === providerId);
-        return { providerId, providerType, baseUrl: provider?.baseUrl, model, temperature };
+        return {
+          providerId,
+          providerType,
+          baseUrl: provider?.baseUrl,
+          binaryPath: provider?.binaryPath,
+          dshProfile: provider?.dshProfile,
+          reasoningEffort: provider?.reasoningEffort,
+          runtimeMode: provider?.runtimeMode,
+          model,
+          temperature,
+        };
       } catch (err) {
         if (!(err instanceof ProviderRequestError)) throw err;
         return `unconfigured:${this.config.roleRoutes[role]?.providerId ?? ''}`;
@@ -196,6 +230,13 @@ export class ModelRouterService extends Service {
         routes,
       ]))
       .digest('hex');
+  }
+
+  async detectLocalRuntimes(providerId?: string): Promise<LocalRuntimeDetectionStatus[]> {
+    const candidates = providerId
+      ? this.config.providers.filter((p) => p.id === providerId)
+      : this.config.providers;
+    return detectAllLocalRuntimes(candidates);
   }
 
   /**
@@ -328,8 +369,14 @@ export class ModelRouterService extends Service {
       );
     }
 
-    if (provider.type === 'dsh_sdk') {
-      return invokeDshSdk(provider, route.model, fullReq, this.cacheTracker);
+    if (isLocalRuntimeProviderType(provider.type)) {
+      return getLocalRuntimeAdapter(provider.type).invoke(
+        provider,
+        route.model,
+        fullReq,
+        this.cacheTracker,
+        this.providerRuntimeOptions,
+      );
     }
 
     throw new Error(`不支持的模型后端类型 "${provider.type}"（禁止静默降级）`);
@@ -337,7 +384,7 @@ export class ModelRouterService extends Service {
 
   /**
    * First-class SSE streaming invocation for hot-path chapter writing.
-   * Streams real tokens from DeepSeek / OpenAI-compatible APIs via `callbacks.onToken`.
+   * Streams real tokens from OpenAI-compatible APIs and local subscription runtimes via `callbacks.onToken`.
    */
   async invokeStream(
     req: Omit<ModelInvocationRequest, 'temperature' | 'enablePrefixCache'> & {
@@ -403,12 +450,15 @@ export class ModelRouterService extends Service {
       return res;
     }
 
-    if (provider.type === 'dsh_sdk') {
-      const res = await invokeDshSdk(provider, route.model, fullReq, this.cacheTracker);
-      if (callbacks?.onToken && res.text) {
-        callbacks.onToken(res.text);
-      }
-      return res;
+    if (isLocalRuntimeProviderType(provider.type)) {
+      return getLocalRuntimeAdapter(provider.type).invokeStream(
+        provider,
+        route.model,
+        fullReq,
+        this.cacheTracker,
+        callbacks,
+        this.providerRuntimeOptions,
+      );
     }
 
     throw new Error(`不支持的模型后端类型 "${provider.type}"（禁止静默降级）`);
@@ -455,44 +505,48 @@ export class ModelRouterService extends Service {
       maxTransientRetries: 0,
     };
 
-    try {
-      const result = await (provider.type === 'openai_compat'
-        ? invokeOpenAICompat(
-            provider,
-            provider.defaultModel,
-            {
-              pluginId: 'kernel.healthcheck',
-              role: 'critic_linter',
-              stablePrefixPrompt: 'You are a concise connectivity probe.',
-              dynamicUserPrompt: 'Reply with OK.',
-              temperature: 0,
-              enablePrefixCache: false,
-              maxTokens: 256,
-            },
-            this.cacheTracker,
-            probeOptions,
-          )
-        : invokeDshSdk(
-            provider,
-            provider.defaultModel,
-            {
-              pluginId: 'kernel.healthcheck',
-              role: 'critic_linter',
-              stablePrefixPrompt: 'Connectivity check.',
-              dynamicUserPrompt: 'Reply with OK.',
-              temperature: 0,
-              enablePrefixCache: false,
-              maxTokens: 256,
-            },
-            this.cacheTracker,
-          ));
+    const healthReq: ModelInvocationRequest = {
+      pluginId: 'kernel.healthcheck',
+      role: 'critic_linter',
+      stablePrefixPrompt: 'You are a concise connectivity probe.',
+      dynamicUserPrompt: 'Reply with OK.',
+      temperature: 0,
+      enablePrefixCache: false,
+      maxTokens: 256,
+    };
 
+    try {
+      const result =
+        provider.type === 'openai_compat'
+          ? await invokeOpenAICompat(
+              provider,
+              provider.defaultModel,
+              healthReq,
+              this.cacheTracker,
+              probeOptions,
+            )
+          : isLocalRuntimeProviderType(provider.type)
+            ? await getLocalRuntimeAdapter(provider.type).invoke(
+                provider,
+                provider.defaultModel,
+                healthReq,
+                this.cacheTracker,
+                probeOptions,
+              )
+            : (() => {
+                throw new Error(`不支持的模型后端类型 "${provider.type}"`);
+              })();
+
+      const modelSuffix =
+        result.telemetry.model && result.telemetry.model !== provider.defaultModel
+          ? ` · 模型 ${result.telemetry.model}`
+          : '';
       return {
         ok: true,
         providerId,
         type: provider.type,
         latencyMs: Date.now() - startedAt,
-        message: `连接成功（响应：${redactSecrets(result.text.slice(0, 40), [provider.apiKey]) || 'OK'}）`,
+        message: `连接成功（响应：${redactSecrets(result.text.slice(0, 40), [provider.apiKey]) || 'OK'}${modelSuffix}）`,
       };
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);

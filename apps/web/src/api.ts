@@ -9,6 +9,7 @@ import type {
   EmpathyIntakeSession,
   HarnessRuntimeConfig,
   HookCard,
+  LocalRuntimeDetectionStatus,
   LookAheadJobStatus,
   PresentationMode,
   ProjectDetailResponse,
@@ -348,4 +349,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ providerId }),
     }),
+
+  detectLocalRuntimes: (providerId?: string) =>
+    request<{ runtimes: LocalRuntimeDetectionStatus[] }>(
+      `/api/runtime/local-runtimes${providerId ? `?providerId=${encodeURIComponent(providerId)}` : ''}`,
+    ),
 };

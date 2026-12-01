@@ -4,6 +4,7 @@ import type {
   CodexEntry,
   ContextSlice,
   ContextSlot,
+  ModelProviderType,
   ReferenceInjectionTrace,
   StoryWorkspaceSnapshot,
 } from '@novel-harness/contracts';
@@ -168,13 +169,23 @@ function getWriterContextBudgetOverride(): number | undefined {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-export function resolveWriterContextBudgetTokens(modelName?: string): number {
+export function resolveWriterContextBudgetTokens(
+  modelName?: string,
+  providerType?: ModelProviderType,
+): number {
   const override = getWriterContextBudgetOverride();
   if (override !== undefined) return override;
   const name = modelName?.trim().toLowerCase() ?? '';
   const model = name.split('/').at(-1) ?? '';
-  if (/^(?:local|standin)[/:.-]/.test(name)) return CONSERVATIVE_UNKNOWN_WINDOW_TOKENS;
-  return /^(?:deepseek|gpt-4o|gpt-4\.1|gpt-[56]|o[134]|gemini-(?:1\.5|[234])|claude-(?:(?:haiku|opus|sonnet)-)?[34])(?:[.:-]|$)|^qwen(?:[\d.:-]|$)/.test(model)
+  if (/^(?:local|standin)(?:[/:.-]|$)/.test(name)) return CONSERVATIVE_UNKNOWN_WINDOW_TOKENS;
+  if (
+    providerType === 'antigravity_local' ||
+    providerType === 'codex_cli' ||
+    providerType === 'dsh_sdk'
+  ) {
+    return 32768;
+  }
+  return /^(?:deepseek|gpt-4o|gpt-4\.1|gpt-[56]|o[134]|gemini(?:-(?:1\.5|[234]|pro|flash|exp))?|antigravity|agy|codex|claude-(?:(?:haiku|opus|sonnet)-)?[34])(?:[.:-]|$)|^qwen(?:[\d.:-]|$)|^(?:pro|flash(?:[_-]lite)?)$/.test(model)
     ? 32768
     : CONSERVATIVE_UNKNOWN_WINDOW_TOKENS;
 }
@@ -1014,6 +1025,7 @@ export class ContextAssemblerService extends Service {
     recentChapters?: RecentChapterInput[];
     codexBudgetChars?: number;
     modelName?: string;
+    providerType?: ModelProviderType;
     contextWindowTokens?: number;
   }): AssembledChapterContext {
     const {
@@ -1194,7 +1206,7 @@ ${soulPrefixBody}${creativeBriefBlock}`;
         : targetRecentProseChars;
 
     const windowTokens = params.contextWindowTokens === undefined
-      ? resolveWriterContextBudgetTokens(params.modelName)
+      ? resolveWriterContextBudgetTokens(params.modelName, params.providerType)
       : getWriterContextBudgetOverride() ?? params.contextWindowTokens;
     const totalInputCharBudget = computeInputCharBudget(windowTokens);
     const baseFixedPromptChars =

@@ -53,7 +53,7 @@ export class NovelHarnessKernel {
       name: '多模型分级热路由器 & Prefix-Cache',
       version: '1.0.0',
       category: 'kernel',
-      description: '按 7 大岗位热插拔模型后端（走位替身 / OpenAI 兼容 / DeepSeek Harness SDK），优化前缀缓存。',
+      description: '按岗位热插拔模型后端（走位替身 / OpenAI 兼容 / 本机订阅引擎 Antigravity · Codex · dsh），优化前缀缓存。',
       status: 'active',
       cordisService: 'modelRouter',
     });

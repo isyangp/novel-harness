@@ -118,13 +118,15 @@ export class DirectStreamWriterService extends Service {
     const recentProseMode = getActiveRecentProseMode();
     const recentProseWindowChapters = getTargetRecentProseWindow(workspace);
 
+    const writerRoute = this.ctx.modelRouter.getRouteForRole('prose_renderer');
     const assembled = this.ctx.contextAssembler.assemble({
       bookTitle: project.title,
       nextChapterNumber,
       workspace,
       recentProseTail,
       recentChapters,
-      modelName: this.ctx.modelRouter.getRouteForRole('prose_renderer').model,
+      modelName: writerRoute.model,
+      providerType: writerRoute.providerType,
     });
 
     const fallback = buildStandInStreamChapter({

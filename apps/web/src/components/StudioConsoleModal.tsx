@@ -1,15 +1,43 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   CrewRole,
   HarnessProfileId,
   HarnessRuntimeConfig,
+  LocalRuntimeDetectionStatus,
+  LocalRuntimeMode,
+  LocalRuntimeReasoningEffort,
+  ModelProviderType,
   ProjectDetailResponse,
   ProviderEndpointConfig,
   RegisteredPluginInfo,
   RuntimeConfigPatch,
 } from '@novel-harness/contracts';
-import { Check, HelpCircle, X } from 'lucide-react';
+import { Check, HelpCircle, RefreshCw, X } from 'lucide-react';
 import { api } from '../api';
+
+function isLocalSubscriptionType(type: ModelProviderType): boolean {
+  return type === 'antigravity_local' || type === 'codex_cli' || type === 'dsh_sdk';
+}
+
+function getLocalModelPlaceholder(type: ModelProviderType): string {
+  if (type === 'antigravity_local') {
+    return 'antigravity-default（或填 pro / flash / gemini-3.6-pro）';
+  }
+  if (type === 'codex_cli') {
+    return 'codex-default（使用本机默认，或填具体模型名）';
+  }
+  return 'dsh-sdk-minimal（或填具体模型名）';
+}
+
+function getLocalBinaryPlaceholder(type: ModelProviderType): string {
+  if (type === 'antigravity_local') {
+    return '留空自动探测 agy 或 Python SDK，或填 ~/.local/bin/agy / python3 路径';
+  }
+  if (type === 'codex_cli') {
+    return '留空自动探测 ChatGPT/Codex CLI，或填 codex 可执行文件路径';
+  }
+  return '留空自动探测本机 dsh，或填 dsh 可执行文件路径';
+}
 
 interface Props {
   mode: 'models' | 'advanced';
@@ -106,6 +134,8 @@ export const StudioConsoleModal: React.FC<Props> = ({
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
+  const [localStatuses, setLocalStatuses] = useState<Record<string, LocalRuntimeDetectionStatus>>({});
+  const [detectingLocals, setDetectingLocals] = useState(false);
 
   // Keyboard- and hover-accessible "?" popover for DeepSeek / OpenAI / Google Gemini
   const [helpOpen, setHelpOpen] = useState(false);
@@ -116,6 +146,28 @@ export const StudioConsoleModal: React.FC<Props> = ({
   useEffect(() => {
     setDraft(structuredClone(config));
   }, [config]);
+
+  const refreshLocalRuntimes = useCallback(async () => {
+    setDetectingLocals(true);
+    try {
+      const { runtimes } = await api.detectLocalRuntimes();
+      const map: Record<string, LocalRuntimeDetectionStatus> = {};
+      for (const status of runtimes) {
+        map[status.providerId] = status;
+      }
+      setLocalStatuses(map);
+    } catch {
+      // Keep UI responsive if detection endpoint fails
+    } finally {
+      setDetectingLocals(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (mode === 'models') {
+      void refreshLocalRuntimes();
+    }
+  }, [mode, refreshLocalRuntimes]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -201,6 +253,265 @@ export const StudioConsoleModal: React.FC<Props> = ({
       setTestingId(null);
     }
   };
+
+  const handleRedetectLocals = async () => {
+    setDetectingLocals(true);
+    try {
+      if (JSON.stringify(draft.providers) !== JSON.stringify(config.providers)) {
+        await saveDraft();
+      }
+      await refreshLocalRuntimes();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '重新探测失败');
+      setDetectingLocals(false);
+    }
+  };
+
+  const renderProviderCard = (provider: ProviderEndpointConfig) => {
+    const isCurrent = draft.roleRoutes.prose_renderer?.providerId === provider.id;
+    const probe = testResults[provider.id];
+    const localStatus = localStatuses[provider.id];
+    const isLocal = isLocalSubscriptionType(provider.type);
+
+    const statusBadgeClass = localStatus
+      ? localStatus.ready
+        ? 'ready'
+        : localStatus.installed
+          ? 'warn'
+          : 'missing'
+      : 'missing';
+
+    const statusBadgeText = detectingLocals && !localStatus
+      ? '探测中…'
+      : !localStatus
+        ? '待探测'
+        : localStatus.ready
+          ? `已就绪${localStatus.version ? ` · ${localStatus.version}` : ''}`
+          : localStatus.installed
+            ? localStatus.authenticated === false
+              ? '已安装 · 待登录'
+              : '已安装 · 需检查'
+            : '未检测到运行时';
+
+    return (
+      <div key={provider.id} className="codex-item">
+        <div className="codex-item-top">
+          <div style={{ minWidth: 0 }}>
+            <div className="provider-title-row">
+              <div style={{ fontSize: 14, fontWeight: 500 }}>{provider.name}</div>
+              {isLocal && (
+                <span className={`runtime-status-badge ${statusBadgeClass}`}>
+                  {statusBadgeText}
+                </span>
+              )}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
+              {provider.notes}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="subtle-btn"
+              disabled={testingId === provider.id}
+              onClick={() => void handleTest(provider.id)}
+            >
+              {testingId === provider.id ? '检测中…' : '测连'}
+            </button>
+            <button
+              type="button"
+              className={isCurrent ? 'accent-btn' : 'subtle-btn'}
+              style={{ padding: '7px 14px', fontSize: 12 }}
+              disabled={saving}
+              onClick={() => void handleQuickSwitch(provider.id)}
+            >
+              {isCurrent ? (
+                <>
+                  <Check size={12} /> 使用中
+                </>
+              ) : (
+                '启用'
+              )}
+            </button>
+          </div>
+        </div>
+
+        {provider.type === 'openai_compat' && (
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: '1fr 1fr',
+              gap: 10,
+              marginTop: 10,
+            }}
+          >
+            <div>
+              <label className="field-label">Base URL</label>
+              <input
+                className="field-input"
+                value={provider.baseUrl || ''}
+                onChange={(e) =>
+                  updateProvider(provider.id, { baseUrl: e.target.value })
+                }
+              />
+            </div>
+            <div>
+              <label className="field-label">默认模型</label>
+              <input
+                className="field-input"
+                value={provider.defaultModel}
+                onChange={(e) =>
+                  updateProvider(provider.id, { defaultModel: e.target.value })
+                }
+              />
+            </div>
+            <div style={{ gridColumn: '1 / -1' }}>
+              <label className="field-label">
+                API Key（仅存本机 SQLite，前端脱敏显示，绝不提交代码库）
+              </label>
+              <input
+                className="field-input"
+                type="password"
+                autoComplete="off"
+                placeholder="sk-..."
+                value={provider.apiKey || ''}
+                onChange={(e) =>
+                  updateProvider(provider.id, { apiKey: e.target.value })
+                }
+              />
+            </div>
+          </div>
+        )}
+
+        {isLocal && (
+          <>
+            {localStatus && (
+              <div className="runtime-detect-hint">
+                <div>{localStatus.summary}</div>
+                {localStatus.installHint && (
+                  <div style={{ color: 'var(--ink-muted)', marginTop: 2 }}>
+                    {localStatus.installHint}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div style={{ marginTop: 10 }}>
+              <label className="field-label">默认模型 / 档位</label>
+              <input
+                className="field-input"
+                placeholder={getLocalModelPlaceholder(provider.type)}
+                value={provider.defaultModel}
+                onChange={(e) =>
+                  updateProvider(provider.id, { defaultModel: e.target.value })
+                }
+              />
+            </div>
+
+            <details className="local-runtime-advanced">
+              <summary>高级选项（自定义路径 / 推理强度 / 运行形态）</summary>
+              <div className="local-runtime-advanced-grid">
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <label className="field-label">自定义可执行文件路径（留空自动探测）</label>
+                  <input
+                    className="field-input"
+                    placeholder={getLocalBinaryPlaceholder(provider.type)}
+                    value={provider.binaryPath || ''}
+                    onChange={(e) =>
+                      updateProvider(provider.id, { binaryPath: e.target.value })
+                    }
+                  />
+                </div>
+
+                {(provider.type === 'codex_cli' || provider.type === 'antigravity_local') && (
+                  <div>
+                    <label className="field-label">推理强度</label>
+                    <select
+                      className="field-input"
+                      value={provider.reasoningEffort || ''}
+                      onChange={(e) =>
+                        updateProvider(provider.id, {
+                          reasoningEffort: (e.target.value || undefined) as
+                            | LocalRuntimeReasoningEffort
+                            | undefined,
+                        })
+                      }
+                    >
+                      <option value="">默认（按岗位自适应）</option>
+                      <option value="low">low（最快）</option>
+                      <option value="medium">medium（均衡）</option>
+                      <option value="high">high（深度思考）</option>
+                      <option value="xhigh">xhigh（极深思考）</option>
+                    </select>
+                  </div>
+                )}
+
+                {(provider.type === 'codex_cli' || provider.type === 'antigravity_local') && (
+                  <div>
+                    <label className="field-label">运行形态</label>
+                    <select
+                      className="field-input"
+                      value={provider.runtimeMode || 'auto'}
+                      onChange={(e) =>
+                        updateProvider(provider.id, {
+                          runtimeMode: e.target.value as LocalRuntimeMode,
+                        })
+                      }
+                    >
+                      {provider.type === 'codex_cli' ? (
+                        <>
+                          <option value="auto">自动优选（app-server 真流式）</option>
+                          <option value="app_server">app-server（stdio JSON-RPC 流式）</option>
+                          <option value="cli">CLI（codex exec --json）</option>
+                        </>
+                      ) : (
+                        <>
+                          <option value="auto">自动探测（优先 agy CLI / 备选 Python SDK）</option>
+                          <option value="cli">Antigravity CLI（agy）</option>
+                          <option value="sdk_sidecar">Python SDK（google-antigravity）</option>
+                        </>
+                      )}
+                    </select>
+                  </div>
+                )}
+
+                {provider.type === 'dsh_sdk' && (
+                  <div style={{ gridColumn: '1 / -1' }}>
+                    <label className="field-label">dsh Profile</label>
+                    <input
+                      className="field-input"
+                      placeholder="sdk-minimal"
+                      value={provider.dshProfile || ''}
+                      onChange={(e) =>
+                        updateProvider(provider.id, { dshProfile: e.target.value })
+                      }
+                    />
+                  </div>
+                )}
+              </div>
+            </details>
+          </>
+        )}
+
+        {probe && (
+          <div
+            style={{
+              marginTop: 8,
+              fontSize: 12,
+              color: probe.ok ? 'var(--accent)' : '#b44',
+            }}
+          >
+            {probe.message}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const visibleProviders = draft.providers.filter((p) => p.id !== 'agent_bridge');
+  const cloudApiProviders = visibleProviders.filter((p) => p.type === 'openai_compat');
+  const localSubProviders = visibleProviders.filter((p) => isLocalSubscriptionType(p.type));
+  const standinProviders = visibleProviders.filter((p) => p.type === 'standin');
 
   return (
     <div
@@ -319,8 +630,8 @@ export const StudioConsoleModal: React.FC<Props> = ({
             </div>
             <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
               {mode === 'models'
-                ? '保持极简配置，支持 DeepSeek、OpenAI、Google Gemini 及兼容端点'
-                : '仅高级模式可见 · Profile 路由、预拍控制与内核插件遥测'}
+                ? '支持云端 API Key（DeepSeek / OpenAI / Gemini）与本机订阅引擎（Antigravity / Codex / dsh）'
+                : '仅高级模式可见 · Profile 路由、跨后端混搭、预拍控制与内核插件遥测'}
             </div>
           </div>
 
@@ -351,108 +662,57 @@ export const StudioConsoleModal: React.FC<Props> = ({
         <div className="panel-body">
           {mode === 'models' && (
             <div>
-              {draft.providers
-                .filter((p) => p.id !== 'agent_bridge')
-                .map((provider) => {
-                  const isCurrent = draft.roleRoutes.prose_renderer?.providerId === provider.id;
-                  const probe = testResults[provider.id];
-                  return (
-                    <div key={provider.id} className="codex-item">
-                      <div className="codex-item-top">
-                        <div>
-                          <div style={{ fontSize: 14, fontWeight: 500 }}>{provider.name}</div>
-                          <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
-                            {provider.notes}
-                          </div>
-                        </div>
-                        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                          <button
-                            type="button"
-                            className="subtle-btn"
-                            disabled={testingId === provider.id}
-                            onClick={() => void handleTest(provider.id)}
-                          >
-                            {testingId === provider.id ? '检测中…' : '测连'}
-                          </button>
-                          <button
-                            type="button"
-                            className={isCurrent ? 'accent-btn' : 'subtle-btn'}
-                            style={{ padding: '7px 14px', fontSize: 12 }}
-                            disabled={saving}
-                            onClick={() => void handleQuickSwitch(provider.id)}
-                          >
-                            {isCurrent ? (
-                              <>
-                                <Check size={12} /> 使用中
-                              </>
-                            ) : (
-                              '启用'
-                            )}
-                          </button>
-                        </div>
+              {cloudApiProviders.length > 0 && (
+                <section className="provider-group" aria-label="云端 / 兼容 API">
+                  <div className="provider-group-head">
+                    <div>
+                      <div className="provider-group-title">云端 / 兼容 API（需 API Key）</div>
+                      <div className="provider-group-sub">
+                        DeepSeek 官方、OpenAI、Google Gemini、OpenRouter 或本地 Ollama
                       </div>
-
-                      {provider.type === 'openai_compat' && (
-                        <div
-                          style={{
-                            display: 'grid',
-                            gridTemplateColumns: '1fr 1fr',
-                            gap: 10,
-                            marginTop: 10,
-                          }}
-                        >
-                          <div>
-                            <label className="field-label">Base URL</label>
-                            <input
-                              className="field-input"
-                              value={provider.baseUrl || ''}
-                              onChange={(e) =>
-                                updateProvider(provider.id, { baseUrl: e.target.value })
-                              }
-                            />
-                          </div>
-                          <div>
-                            <label className="field-label">默认模型</label>
-                            <input
-                              className="field-input"
-                              value={provider.defaultModel}
-                              onChange={(e) =>
-                                updateProvider(provider.id, { defaultModel: e.target.value })
-                              }
-                            />
-                          </div>
-                          <div style={{ gridColumn: '1 / -1' }}>
-                            <label className="field-label">
-                              API Key（仅存本机 SQLite，前端脱敏显示，绝不提交代码库）
-                            </label>
-                            <input
-                              className="field-input"
-                              type="password"
-                              autoComplete="off"
-                              placeholder="sk-..."
-                              value={provider.apiKey || ''}
-                              onChange={(e) =>
-                                updateProvider(provider.id, { apiKey: e.target.value })
-                              }
-                            />
-                          </div>
-                        </div>
-                      )}
-
-                      {probe && (
-                        <div
-                          style={{
-                            marginTop: 8,
-                            fontSize: 12,
-                            color: probe.ok ? 'var(--accent)' : '#b44',
-                          }}
-                        >
-                          {probe.message}
-                        </div>
-                      )}
                     </div>
-                  );
-                })}
+                  </div>
+                  {cloudApiProviders.map(renderProviderCard)}
+                </section>
+              )}
+
+              {localSubProviders.length > 0 && (
+                <section className="provider-group" aria-label="本机订阅引擎">
+                  <div className="provider-group-head">
+                    <div>
+                      <div className="provider-group-title">
+                        本机订阅引擎（免 API Key · 复用本机官方登录）
+                      </div>
+                      <div className="provider-group-sub">
+                        严格只读沙箱隔离，仅调用官方 CLI / SDK，支持真流式输出与按岗位混搭
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="ghost-btn bordered"
+                      style={{ padding: '4px 10px', fontSize: 11 }}
+                      disabled={detectingLocals}
+                      onClick={() => void handleRedetectLocals()}
+                    >
+                      <RefreshCw size={12} className={detectingLocals ? 'spin-icon' : ''} />
+                      {detectingLocals ? '探测中…' : '重新探测'}
+                    </button>
+                  </div>
+                  {localSubProviders.map(renderProviderCard)}
+                </section>
+              )}
+
+              {standinProviders.length > 0 && (
+                <section className="provider-group" aria-label="离线走位替身">
+                  <div className="provider-group-head">
+                    <div>
+                      <div className="provider-group-title">离线验城引擎（零成本）</div>
+                      <div className="provider-group-sub">无需联网或订阅，用于快速体验功能流程</div>
+                    </div>
+                  </div>
+                  {standinProviders.map(renderProviderCard)}
+                </section>
+              )}
             </div>
           )}
 
@@ -507,8 +767,11 @@ export const StudioConsoleModal: React.FC<Props> = ({
               </div>
 
               <label className="field-label" style={{ marginTop: 14 }}>
-                v3 核心岗位分级路由
+                v3 核心岗位分级路由（支持跨后端混搭）
               </label>
+              <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginBottom: 8 }}>
+                可自由组合不同引擎，例如主笔使用 Google Antigravity 写文笔、采风与后台记账使用 OpenAI Codex 或 DeepSeek；变更路由将自动作废旧预拍缓存。
+              </div>
               {CORE_V3_ROLES.map((role) => {
                 const route = draft.roleRoutes[role];
                 const meta = roleLabels[role];

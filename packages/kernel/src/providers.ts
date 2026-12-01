@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
 import type {
   CrewRole,
   ModelProviderType,
@@ -130,7 +129,14 @@ export function estimateCostCny(
   cacheHit: boolean,
   actualCacheHitTokens?: number,
 ): number {
-  if (providerType === 'standin' || providerType === 'agent_bridge') return 0;
+  if (
+    providerType === 'standin' ||
+    providerType === 'agent_bridge' ||
+    providerType === 'codex_cli' ||
+    providerType === 'antigravity_local'
+  ) {
+    return 0;
+  }
   // DeepSeek-class approximate pricing: ¥1/1M cached input, ¥2/1M uncached input, ¥8/1M output
   const outputRate = 0.000008;
   if (typeof actualCacheHitTokens === 'number' && actualCacheHitTokens >= 0) {
@@ -1232,68 +1238,6 @@ export async function invokeOpenAICompatStream(
       await sleepWithAbort(pendingBackoffMs, req.signal);
     }
   }
-}
-
-/**
- * Thin isolation adapter for DeepSeek Harness (`@deepseek-ai/dsh-sdk-client`).
- * Drives a `dsh` headless runtime subprocess over stdio JSON-RPC while shielding
- * Novel Harness crew plugins from upstream RC protocol changes.
- */
-export async function invokeDshSdk(
-  provider: ProviderEndpointConfig,
-  model: string,
-  req: ModelInvocationRequest,
-  cacheTracker: PrefixCacheTracker,
-): Promise<ModelInvocationResult> {
-  const startedAt = Date.now();
-  const cacheHit = cacheTracker.checkAndRecord(req.stablePrefixPrompt, req.enablePrefixCache);
-
-  const profile = provider.dshProfile || 'sdk-minimal';
-  const command = provider.baseUrl?.trim() || 'npx';
-  const args =
-    command === 'npx'
-      ? ['-y', '@deepseek-ai/dsh', '--profile', profile]
-      : ['--profile', profile];
-
-  const harness = new DeepSeekHarness({
-    launch: {
-      command,
-      args,
-      requestTimeoutMs: 90_000,
-    },
-    model: model && model !== 'dsh-sdk-minimal' ? model : undefined,
-    maxTokens: req.maxTokens ?? 3200,
-  });
-
-  const combinedPrompt = `${req.stablePrefixPrompt}\n\n---\n\n${req.dynamicUserPrompt}`;
-
-  let text = '';
-  try {
-    await harness.start();
-    const runResult = await harness.run(combinedPrompt);
-    text = (runResult.finalResponse || '').trim();
-  } finally {
-    await harness.close().catch(() => {});
-  }
-
-  const inputTokens = estimateTokens(combinedPrompt);
-  const outputTokens = estimateTokens(text);
-
-  return {
-    usedStandIn: false,
-    text,
-    telemetry: {
-      pluginId: req.pluginId,
-      role: req.role,
-      providerType: 'dsh_sdk',
-      model,
-      latencyMs: Date.now() - startedAt,
-      inputTokensEst: inputTokens,
-      outputTokensEst: outputTokens,
-      prefixCacheHitEst: cacheHit,
-      costCnyEst: estimateCostCny('dsh_sdk', inputTokens, outputTokens, cacheHit),
-    },
-  };
 }
 
 export async function invokeAgentBridge(

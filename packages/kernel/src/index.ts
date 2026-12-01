@@ -13,6 +13,21 @@ export {
 export { NovelHarnessKernel, type KernelBootOptions } from './harness.js';
 export { LookAheadQueueService, type PreproduceTaskFn } from './lookahead.js';
 export {
+  antigravityLocalRuntimeAdapter,
+  buildLocalAgentSystemGuard,
+  codexLocalRuntimeAdapter,
+  detectAllLocalRuntimes,
+  dshLocalRuntimeAdapter,
+  ensureIsolatedSandboxDir,
+  getLocalRuntimeAdapter,
+  isLocalRuntimeProviderType,
+  LOCAL_RUNTIME_PROVIDER_TYPES,
+  resolveCodexBinary,
+  resolveDshBinary,
+  terminateChildProcess,
+  type LocalRuntimeAdapter,
+} from './localRuntimes.js';
+export {
   DEFAULT_PROVIDER_RUNTIME_OPTIONS,
   estimateCostCny,
   estimateTokens,

@@ -267,6 +267,13 @@ export async function createNovelHarnessServer(options?: {
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/runtime/local-runtimes') {
+        const providerId = url.searchParams.get('providerId') || undefined;
+        const runtimes = await kernel.router.detectLocalRuntimes(providerId);
+        sendJson(res, 200, { runtimes });
+        return;
+      }
+
       // ---- v3 Formal Multi-Round Empathy Intake (/api/intake/start -> /turn -> /commit) ----
       if (method === 'POST' && pathname === '/api/intake/start') {
         const body = await readJsonBody<{

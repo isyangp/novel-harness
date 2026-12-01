@@ -19,7 +19,19 @@ export type CrewRole =
   | 'async_scribe'
   | 'adaptive_dispatcher';
 
-export type ModelProviderType = 'standin' | 'openai_compat' | 'dsh_sdk' | 'agent_bridge';
+export type ModelProviderType =
+  | 'standin'
+  | 'openai_compat'
+  | 'dsh_sdk'
+  | 'codex_cli'
+  | 'antigravity_local'
+  | 'agent_bridge';
+
+export type LocalRuntimeProviderType = 'codex_cli' | 'antigravity_local' | 'dsh_sdk';
+
+export type LocalRuntimeReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+
+export type LocalRuntimeMode = 'auto' | 'cli' | 'app_server' | 'sdk_sidecar';
 
 export interface StoryCustomization {
   worldStage: string;
@@ -938,9 +950,30 @@ export interface ProviderEndpointConfig {
   baseUrl?: string;
   apiKey?: string;
   dshProfile?: string;
+  /** 本机订阅引擎的可执行文件路径（或 Python 解释器路径，留空则自动探测） */
+  binaryPath?: string;
+  /** 推理强度档位（支持 Codex / Antigravity 等本机订阅引擎） */
+  reasoningEffort?: LocalRuntimeReasoningEffort;
+  /** 运行形态覆盖（auto 自动优选 / cli / app_server / sdk_sidecar） */
+  runtimeMode?: LocalRuntimeMode;
   defaultModel: string;
   enabled: boolean;
   notes?: string;
+}
+
+export interface LocalRuntimeDetectionStatus {
+  providerId: string;
+  providerType: LocalRuntimeProviderType;
+  installed: boolean;
+  /** true=已确认登录态，false=确认未登录，null=需测连时由官方运行时校验 */
+  authenticated: boolean | null;
+  ready: boolean;
+  mode: 'cli' | 'app_server' | 'sdk_sidecar' | 'none';
+  binaryPath?: string;
+  version?: string;
+  summary: string;
+  installHint?: string;
+  checkedAt: string;
 }
 
 export interface RoleModelRoute {
