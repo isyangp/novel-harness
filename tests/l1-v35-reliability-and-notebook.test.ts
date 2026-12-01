@@ -197,8 +197,8 @@ describe('Milestone 1 author notebook and canonical workspace', () => {
       expect(initial.data.branchId).toBe(branchId);
       expect(initial.data.revision).toBe(canon.getBranchRevision(branchId));
 
-      const originalScribe = ctx.asyncScribe.processChapter.bind(ctx.asyncScribe);
-      vi.spyOn(ctx.asyncScribe, 'processChapter').mockImplementationOnce(async (params) => {
+      const originalScribe = ctx.asyncScribe.extractChapterMemory.bind(ctx.asyncScribe);
+      vi.spyOn(ctx.asyncScribe, 'extractChapterMemory').mockImplementationOnce(async (params) => {
         await release.promise;
         const result = await originalScribe(params);
         result.workspace.codex.push(codex('new-scribe-entry'));

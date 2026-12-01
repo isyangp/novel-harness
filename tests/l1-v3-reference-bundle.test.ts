@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ReferenceBundle, StoryWorkspaceSnapshot } from '@novel-harness/contracts';
 import {
   buildReferenceBundle,
@@ -304,9 +304,11 @@ tags: 古风, 江湖, 剑客, 夜雨
     );
 
     // Relevant modern harbor query -> retrieves full untruncated licensed JSON entry, rejects unlabeled & classical
+    const generateOriginalCalibration = vi.fn(async () => ({ text: '这段原创试音本应在真实正文入包后直接跳过，因此不会出现。' }));
     const hitHarbor = await buildReferenceBundle('现代都市 港口 雾夜 悬疑', undefined, {
       enableOnlineLookup: false,
       localCorpusDir: corpusDir,
+      generateOriginalCalibration,
     });
     const licensedItems = hitHarbor.items.filter(
       (i) => i.kind === REFERENCE_ITEM_KINDS.LICENSED_EXCERPT,
@@ -319,6 +321,7 @@ tags: 古风, 江湖, 剑客, 夜雨
     expect(hitHarbor.items.some((i) => i.text.includes('没有任何授权声明'))).toBe(false);
     // Since real licensed prose matched, no synthetic calibration fallback should be added
     expect(hitHarbor.items.some(isOriginalCalibrationItem)).toBe(false);
+    expect(generateOriginalCalibration).not.toHaveBeenCalled();
 
     // Irrelevant query -> 0 licensed items ("不相干宁缺勿滥")
     const missRes = await buildReferenceBundle('星际虫族 机甲 宇宙战舰', undefined, {

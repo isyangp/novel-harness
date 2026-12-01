@@ -122,6 +122,7 @@ export class DirectStreamWriterService extends Service {
       workspace,
       recentProseTail,
       recentChapters,
+      modelName: this.ctx.modelRouter.getRouteForRole('prose_renderer').model,
     });
 
     const fallback = buildStandInStreamChapter({

@@ -43,7 +43,7 @@ const CATEGORY_LABEL: Record<CodexEntry['category'], string> = {
 
 const LEGACY_RECENT_TAIL_CHARS = 1800;
 const CODEX_SCAN_TAIL_CHARS = 1600;
-const DEFAULT_CODEX_BUDGET_CHARS = 2200;
+const DEFAULT_CODEX_BUDGET_CHARS = 2800;
 const MAX_RECENT_FULL_CHAPTERS = 2;
 const WRITER_RESERVED_OUTPUT_TOKENS = 4400;
 // Conservative planning estimate for unknown provider capacity (NOT a probed/vendor capacity).
@@ -140,8 +140,7 @@ const MIN_USEFUL_REFERENCE_CHARS = 180;
 const MIN_ESTABLISHED_PROSE_CHARS = 800;
 const MATURE_SERIAL_PROSE_CHARS = 3600;
 
-function computeInputCharBudget(): number {
-  const windowTokens = getBudgetWindowTokens();
+function computeInputCharBudget(windowTokens: number): number {
   const remainingAfterOutput = Math.max(0, windowTokens - WRITER_RESERVED_OUTPUT_TOKENS);
   const safetyMarginTokens = Math.min(
     1024,
@@ -164,15 +163,32 @@ export function getTargetRecentProseWindow(workspace: StoryWorkspaceSnapshot): 1
   return workspace.recentProseWindowChapters === 1 ? 1 : 2;
 }
 
-function getBudgetWindowTokens(): number {
-  const raw = process.env.NOVEL_HARNESS_WRITER_CONTEXT_BUDGET_TOKENS;
-  if (raw) {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return Math.floor(parsed);
-    }
-  }
-  return CONSERVATIVE_UNKNOWN_WINDOW_TOKENS;
+function getWriterContextBudgetOverride(): number | undefined {
+  const raw = process.env.NOVEL_HARNESS_WRITER_CONTEXT_BUDGET_TOKENS?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export function resolveWriterContextBudgetTokens(modelName?: string): number {
+  const override = getWriterContextBudgetOverride();
+  if (override !== undefined) return override;
+  const name = modelName?.trim().toLowerCase() ?? '';
+  const model = name.split('/').at(-1) ?? '';
+  if (/^(?:local|standin)[/:.-]/.test(name)) return CONSERVATIVE_UNKNOWN_WINDOW_TOKENS;
+  return /^(?:deepseek|gpt-4o|gpt-4\.1|gpt-[56]|o[134]|gemini-(?:1\.5|[234])|claude-(?:(?:haiku|opus|sonnet)-)?[34])(?:[.:-]|$)|^qwen(?:[\d.:-]|$)/.test(model)
+    ? 32768
+    : CONSERVATIVE_UNKNOWN_WINDOW_TOKENS;
+}
+
+function recentVolumeMilestones(value: string): string {
+  const text = value.trim();
+  const maxChars = 4000;
+  if (text.length <= maxChars) return text;
+  const start = text.length - maxChars;
+  if (text[start - 1] === '\n') return text.slice(start);
+  const nextLine = text.indexOf('\n', start);
+  return text.slice(nextLine === -1 ? start : nextLine + 1);
 }
 
 function formatLegacyTail(chapters: RecentChapterInput[]): string {
@@ -186,8 +202,8 @@ function formatLegacyTail(chapters: RecentChapterInput[]): string {
 
 function buildBudgetedRecentProse(
   recentChapters: RecentChapterInput[],
-  fixedPromptChars: number,
-  targetWindowChapters: 1 | 2 = MAX_RECENT_FULL_CHAPTERS,
+  proseCharBudget: number,
+  targetWindowChapters: 1 | 2,
 ): { heading: string; content: string } {
   const effectiveWindow = targetWindowChapters === 1 ? 1 : MAX_RECENT_FULL_CHAPTERS;
   const fullHeading =
@@ -198,20 +214,6 @@ function buildBudgetedRecentProse(
   if (candidates.length === 0) {
     return { heading: fullHeading, content: '' };
   }
-
-  const windowTokens = getBudgetWindowTokens();
-  const remainingAfterOutput = Math.max(0, windowTokens - WRITER_RESERVED_OUTPUT_TOKENS);
-  const safetyMarginTokens = Math.min(
-    1024,
-    Math.floor(windowTokens * 0.08),
-    Math.floor(remainingAfterOutput * 0.25),
-  );
-  const fixedInputTokens = Math.ceil(fixedPromptChars / CONSERVATIVE_CHARS_PER_TOKEN);
-  const availableProseTokens = Math.max(
-    0,
-    remainingAfterOutput - safetyMarginTokens - fixedInputTokens,
-  );
-  const proseCharBudget = Math.floor(availableProseTokens * CONSERVATIVE_CHARS_PER_TOKEN);
 
   const remaining = [...candidates];
   while (remaining.length > 0) {
@@ -583,7 +585,8 @@ export function assessBookVoiceEstablishment(params: {
   const targetProfile = [
     workspace.soulMd,
     workspace.creativeBrief ?? '',
-    ...items.map((i) => `${i.kind} ${i.title} ${i.text}`),
+    ...items.filter((i) => !i.kind.toLowerCase().startsWith('original_calibration'))
+      .map((i) => `${i.kind} ${i.title} ${i.text}`),
   ]
     .join('\n')
     .toLowerCase();
@@ -994,6 +997,8 @@ export class ContextAssemblerService extends Service {
     recentProseTail: string;
     recentChapters?: RecentChapterInput[];
     codexBudgetChars?: number;
+    modelName?: string;
+    contextWindowTokens?: number;
   }): AssembledChapterContext {
     const {
       bookTitle,
@@ -1041,8 +1046,9 @@ export class ContextAssemblerService extends Service {
 
     // 2. Hierarchical timeline memory (`03_timeline.md`: compacted milestones + recent chapter summaries with verified quotes)
     const timelineParts: string[] = [];
-    if (workspace.volumeMilestonesMd.trim()) {
-      timelineParts.push(`【前卷里程碑】\n${workspace.volumeMilestonesMd.trim()}`);
+    const milestones = recentVolumeMilestones(workspace.volumeMilestonesMd);
+    if (milestones) {
+      timelineParts.push(`【前卷里程碑】\n${milestones}`);
     }
     if (workspace.recentSummaries.length > 0) {
       const recentLines = workspace.recentSummaries
@@ -1153,7 +1159,10 @@ ${soulPrefixBody}${creativeBriefBlock}`;
         ? formatRecentChapterBlock(targetProseChapters[targetProseChapters.length - 1]!).length
         : targetRecentProseChars;
 
-    const totalInputCharBudget = computeInputCharBudget();
+    const windowTokens = params.contextWindowTokens === undefined
+      ? resolveWriterContextBudgetTokens(params.modelName)
+      : getWriterContextBudgetOverride() ?? params.contextWindowTokens;
+    const totalInputCharBudget = computeInputCharBudget(windowTokens);
     const baseFixedPromptChars =
       stablePrefixPrompt.length +
       timelineBody.length +
@@ -1225,7 +1234,7 @@ ${soulPrefixBody}${creativeBriefBlock}`;
         160;
       const budgeted = buildBudgetedRecentProse(
         recentChapters,
-        fixedPromptChars,
+        Math.max(0, totalInputCharBudget - fixedPromptChars),
         targetWindowChapters,
       );
       recentProseHeading = budgeted.heading;

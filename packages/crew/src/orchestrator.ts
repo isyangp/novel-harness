@@ -13,6 +13,7 @@ import type {
   FutureBeat,
   InternalStoryBible,
   LivingAnchor,
+  PendingCompactionTask,
   PendingReaderNote,
   PilotBatch,
   PresentationMode,
@@ -46,7 +47,7 @@ import { offstageActorPlugin } from './harness/offstageActor.js';
 import { actorSandboxPlugin } from './plugins/actorSandbox.js';
 import { directorPlugin } from './plugins/director.js';
 import { dnaDecoderPlugin } from './plugins/dnaDecoder.js';
-import { empathyIntakePlugin } from './plugins/empathyIntake.js';
+import { empathyIntakePlugin, throwIfIntakeAborted } from './plugins/empathyIntake.js';
 import { primingAssistantPlugin } from './plugins/primingAssistant.js';
 import {
   getActiveBlacklist,
@@ -325,6 +326,7 @@ export class StoryCrewOrchestrator extends Service {
       workspace: committed.workspace,
     };
 
+    throwIfIntakeAborted(params.signal);
     this.ctx.canon.createProject(project, mainBranch, snapshot);
 
     return {
@@ -356,8 +358,8 @@ export class StoryCrewOrchestrator extends Service {
 
   /**
    * Executes v3.0 Cold Path asynchronously (AsyncScribe -> stepwise persist -> AdaptiveDispatcher -> LookAhead).
-   * - Persists Stage 1 (Scribe) before Stage 2 (Dispatcher) so a Dispatcher failure never drops extracted memory.
-   * - If Stage 1 (Scribe) still fails after its bounded length-truncation retry:
+   * - Persists chapter memory before compaction and records a failed archive for retry on the next chapter.
+   * - If extraction still fails after its bounded length-truncation retry:
    *   1. NEVER fabricates fake standin summaries/Codex entries to impersonate success.
    *   2. Persists explicit recoverable/retryable state (`chapter.scribeState` + `workspace.pendingScribeBackfill`)
    *      while keeping Chapter N's real prose and prior workspace intact.
@@ -376,11 +378,10 @@ export class StoryCrewOrchestrator extends Service {
     if (signal?.aborted) return chapter;
 
     const isStoredInCanon = Boolean(this.ctx.canon.getChapter(chapter.id));
-    let scribeRes: Awaited<ReturnType<StoryCrewOrchestrator['ctx']['asyncScribe']['processChapter']>> | null =
-      null;
+    let scribeRes: Awaited<ReturnType<StoryCrewOrchestrator['ctx']['asyncScribe']['extractChapterMemory']>>;
 
     try {
-      scribeRes = await this.ctx.asyncScribe.processChapter({
+      scribeRes = await this.ctx.asyncScribe.extractChapterMemory({
         workspace: baseWorkspace,
         chapterNumber: chapter.chapterNumber,
         chapterId: chapter.id,
@@ -460,7 +461,7 @@ export class StoryCrewOrchestrator extends Service {
       .map((s) => `第${s.chapterNumber}章：${s.summary}`)
       .join('\n');
     chapter.cliffhangerHook = scribeRes.cliffhangerHook;
-    chapter.compactionTriggered = scribeRes.compactionTriggered;
+    chapter.compactionTriggered = false;
     chapter.volumeTransitionTriggered = scribeRes.volumeTransitionTriggered;
     chapter.scribeState = {
       status: 'completed',
@@ -468,38 +469,24 @@ export class StoryCrewOrchestrator extends Service {
       updatedAt: now,
     };
 
-    const afterScribeSteps = [
-      ...chapter.telemetry.steps,
-      ...scribeRes.telemetrySteps,
-    ];
-    chapter.telemetry = aggregateTelemetry(afterScribeSteps, 0);
+    chapter.telemetry = aggregateTelemetry([...chapter.telemetry.steps, ...scribeRes.telemetrySteps], 0);
 
-    if (isStoredInCanon) {
-      // Stage 1 atomic persist: never lose Scribe extraction even if Stage 2 Dispatcher fails!
-      this.ctx.canon.updateChapter(chapter);
-      if (scribeRes.compactionTriggered) {
-        this.ctx.canon.appendEvent(
-          project.id,
-          branchId,
-          chapter.chapterNumber,
-          'VOLUME_COMPACTED',
-          {
-            chapterId: chapter.id,
-            volumeTransitionTriggered: scribeRes.volumeTransitionTriggered,
-            archivedVolumeId: scribeRes.archivedVolume?.id,
-            recentProseWindowChapters: scribeRes.workspace.recentProseWindowChapters ?? 2,
-            milestonesLength: scribeRes.workspace.volumeMilestonesMd.length,
-            remainingSummaries: scribeRes.workspace.recentSummaries.length,
-          },
-        );
+    if (isStoredInCanon) this.ctx.canon.updateChapter(chapter);
+
+    const task = scribeRes.pendingCompaction ?? scribeRes.workspace.pendingCompaction;
+    if (task) {
+      const archived = await this.applyChapterCompaction(chapter, scribeRes.workspace, task, signal);
+      if (isStoredInCanon) {
+        this.ctx.canon.updateChapter(chapter);
+        if (archived) this.recordChapterCompaction(chapter, archived);
       }
     }
 
     try {
       const dispatchRes = await this.ctx.adaptiveDispatcher.maybeUpdateWhisper({
         bookTitle: project.title,
-        workspace: scribeRes.workspace,
-        compactionTriggered: scribeRes.compactionTriggered,
+        workspace: chapter.worldSnapshot.workspace ?? scribeRes.workspace,
+        compactionTriggered: Boolean(chapter.compactionTriggered),
         volumeTransitionTriggered: scribeRes.volumeTransitionTriggered,
         chapterNumber: chapter.chapterNumber,
         signal,
@@ -508,7 +495,7 @@ export class StoryCrewOrchestrator extends Service {
       chapter.worldSnapshot.workspace = dispatchRes.workspace;
       chapter.dispatcherTriggered = dispatchRes.triggered;
       chapter.telemetry = aggregateTelemetry(
-        [...afterScribeSteps, ...dispatchRes.telemetrySteps],
+        [...chapter.telemetry.steps, ...dispatchRes.telemetrySteps],
         0,
       );
 
@@ -527,6 +514,61 @@ export class StoryCrewOrchestrator extends Service {
     }
 
     return chapter;
+  }
+
+  private async applyChapterCompaction(
+    chapter: ChapterNode,
+    workspace: StoryWorkspaceSnapshot,
+    task: PendingCompactionTask,
+    signal?: AbortSignal,
+  ): Promise<ArchivedVolumeRecord | undefined> {
+    let compacted: Awaited<ReturnType<StoryCrewOrchestrator['ctx']['asyncScribe']['executeCompaction']>>;
+    try {
+      compacted = await this.ctx.asyncScribe.executeCompaction({
+        workspace,
+        task,
+        currentChapterNumber: chapter.chapterNumber,
+        signal,
+      });
+    } catch (err) {
+      chapter.worldSnapshot.workspace = {
+        ...workspace,
+        pendingCompaction: {
+          ...task,
+          failedAt: new Date().toISOString(),
+          errorMessage: err instanceof Error ? err.message : String(err),
+        },
+      };
+      return;
+    }
+
+    chapter.worldSnapshot.workspace = compacted.workspace;
+    chapter.worldSnapshot.recentSummary = compacted.workspace.recentSummaries
+      .map((s) => `第${s.chapterNumber}章：${s.summary}`)
+      .join('\n');
+    chapter.compactionTriggered = compacted.compactionTriggered;
+    chapter.telemetry = aggregateTelemetry([...chapter.telemetry.steps, ...compacted.telemetrySteps], 0);
+    return compacted.archivedVolume;
+  }
+
+  private recordChapterCompaction(chapter: ChapterNode, archived: ArchivedVolumeRecord): void {
+    const workspace = chapter.worldSnapshot.workspace;
+    if (!workspace) return;
+
+    this.ctx.canon.appendEvent(
+      chapter.projectId,
+      chapter.branchId,
+      chapter.chapterNumber,
+      'VOLUME_COMPACTED',
+      {
+        chapterId: chapter.id,
+        volumeTransitionTriggered: chapter.volumeTransitionTriggered,
+        archivedVolumeId: archived.id,
+        recentProseWindowChapters: workspace.recentProseWindowChapters ?? 2,
+        milestonesLength: workspace.volumeMilestonesMd.length,
+        remainingSummaries: workspace.recentSummaries.length,
+      },
+    );
   }
 
   /**
@@ -1063,7 +1105,7 @@ export class StoryCrewOrchestrator extends Service {
       headChapter && freshChapter.chapterNumber < headChapter.chapterNumber,
     );
 
-    const scribeRes = await this.ctx.asyncScribe.processChapter({
+    const scribeRes = await this.ctx.asyncScribe.extractChapterMemory({
       workspace: activeWorkspace,
       chapterNumber: freshChapter.chapterNumber,
       chapterId: freshChapter.id,
@@ -1107,28 +1149,43 @@ export class StoryCrewOrchestrator extends Service {
       freshChapter.worldSnapshot.recentSummary = scribeRes.workspace.recentSummaries
         .map((s) => `第${s.chapterNumber}章：${s.summary}`)
         .join('\n');
-      freshChapter.compactionTriggered = scribeRes.compactionTriggered;
+      freshChapter.compactionTriggered = false;
       freshChapter.volumeTransitionTriggered = scribeRes.volumeTransitionTriggered;
     }
     this.ctx.canon.updateChapter(freshChapter);
 
-    const { revision } = this.ctx.canon.saveWorkspaceOverride(
-      params.projectId,
-      branchId,
-      scribeRes.workspace,
-      isHistoricalChapter ? 'retry_chapter_scribe_historical_backfill' : 'retry_chapter_scribe',
-    );
+    const reason = isHistoricalChapter ? 'retry_chapter_scribe_historical_backfill' : 'retry_chapter_scribe';
+    const mode = isHistoricalChapter ? 'historical_backfill' : 'head_full';
+    let workspace = scribeRes.workspace;
+    let { revision } = this.ctx.canon.saveWorkspaceOverride(params.projectId, branchId, workspace, reason);
     this.ctx.lookAhead.invalidate(params.projectId, branchId, revision);
-    if (headChapter) {
-      this.triggerLookAhead(params.projectId, branchId, headChapter);
+
+    const task = scribeRes.pendingCompaction ?? workspace.pendingCompaction;
+    if (!isHistoricalChapter && headChapter?.id === freshChapter.id && task) {
+      const archived = await this.applyChapterCompaction(freshChapter, workspace, task, params.signal);
+      const currentRevision = this.ctx.canon.getBranchRevision(branchId);
+      if (currentRevision !== revision) {
+        // A newer workspace may already include reader edits or the next chapter.
+        return {
+          chapter: this.ctx.canon.getChapter(freshChapter.id) ?? freshChapter,
+          workspace: this.readWorkspace(project, branchId),
+          revision: currentRevision,
+          mode,
+        };
+      }
+
+      workspace = freshChapter.worldSnapshot.workspace ?? workspace;
+      this.ctx.canon.updateChapter(freshChapter);
+      ({ revision } = this.ctx.canon.saveWorkspaceOverride(params.projectId, branchId, workspace, reason));
+      if (archived) this.recordChapterCompaction(freshChapter, archived);
+      this.ctx.lookAhead.invalidate(params.projectId, branchId, revision);
     }
 
-    return {
-      chapter: freshChapter,
-      workspace: scribeRes.workspace,
-      revision,
-      mode: isHistoricalChapter ? 'historical_backfill' : 'head_full',
-    };
+    if (headChapter) {
+      this.triggerLookAhead(params.projectId, branchId, headChapter.id === freshChapter.id ? freshChapter : headChapter);
+    }
+
+    return { chapter: freshChapter, workspace, revision, mode };
   }
 
   /**

@@ -4,6 +4,7 @@ import type {
   ArchivedVolumeRecord,
   CodexCategory,
   CodexEntry,
+  PendingCompactionTask,
   StepTelemetry,
   StoryWorkspaceSnapshot,
   VerifiedQuoteAnchor,
@@ -31,6 +32,9 @@ export interface ScribeUpsertItem {
 
 export interface ScribeVolumeTransitionSignal {
   shouldTransition: boolean;
+  isMajorStageJump?: boolean;
+  narrowProseWindow?: boolean;
+  compactPreviousChapters?: boolean;
   reason?: string;
   volumeTitle?: string;
 }
@@ -44,15 +48,34 @@ export interface ScribeExtractionPayload {
   volumeTransition?: ScribeVolumeTransitionSignal;
 }
 
-export interface AsyncScribeResult {
+interface ChapterMemoryResult {
   workspace: StoryWorkspaceSnapshot;
-  compactionTriggered: boolean;
   volumeTransitionTriggered: boolean;
-  archivedVolume?: ArchivedVolumeRecord;
+  pendingCompaction?: PendingCompactionTask;
   addedCodexTitles: string[];
   updatedCodexTitles: string[];
   cliffhangerHook: string;
   telemetrySteps: StepTelemetry[];
+}
+
+interface CompactionResult {
+  workspace: StoryWorkspaceSnapshot;
+  compactionTriggered: boolean;
+  archivedVolume?: ArchivedVolumeRecord;
+  telemetrySteps: StepTelemetry[];
+}
+
+export interface AsyncScribeResult extends ChapterMemoryResult, CompactionResult {}
+
+interface ChapterMemoryParams {
+  workspace: StoryWorkspaceSnapshot;
+  chapterNumber: number;
+  chapterId?: string;
+  chapterTitle: string;
+  chapterContent: string;
+  /** Only backfill the summary and verified quote anchors when newer chapters exist. */
+  historicalBackfill?: boolean;
+  signal?: AbortSignal;
 }
 
 export type QuoteVerificationResult =
@@ -447,27 +470,31 @@ function buildStandInScribeExtraction(params: {
  */
 export class AsyncScribeService extends Service {
   /** High safety ceiling ONLY to bound unbounded single-volume marathons (never triggers volume shift!). */
-  static readonly SAFETY_SUMMARY_CAP = 18;
+  static readonly SAFETY_SUMMARY_CAP = 15;
   static readonly SAFETY_KEEP_RECENT = 6;
 
   constructor(ctx: Context) {
     super(ctx, 'asyncScribe');
   }
 
-  async processChapter(params: {
-    workspace: StoryWorkspaceSnapshot;
-    chapterNumber: number;
-    chapterId?: string;
-    chapterTitle: string;
-    chapterContent: string;
-    /**
-     * Historical backfill safety gate (when retrying an older chapter after newer chapters exist):
-     * Backfills ONLY ordered chapter summary + prose-verified quote anchors (chapter & matching existing Codex);
-     * NEVER mutates current character/Codex status/summary/detail, reader notes, or triggers volume shift/archival!
-     */
-    historicalBackfill?: boolean;
-    signal?: AbortSignal;
-  }): Promise<AsyncScribeResult> {
+  async processChapter(params: ChapterMemoryParams): Promise<AsyncScribeResult> {
+    const memory = await this.extractChapterMemory(params);
+    if (!memory.pendingCompaction) return { ...memory, compactionTriggered: false };
+    const { pendingCompaction, ...extraction } = memory;
+    const compaction = await this.executeCompaction({
+      workspace: memory.workspace,
+      task: pendingCompaction,
+      currentChapterNumber: params.chapterNumber,
+      signal: params.signal,
+    });
+    return {
+      ...extraction,
+      ...compaction,
+      telemetrySteps: [...memory.telemetrySteps, ...compaction.telemetrySteps],
+    };
+  }
+
+  async extractChapterMemory(params: ChapterMemoryParams): Promise<ChapterMemoryResult> {
     const {
       workspace,
       chapterNumber,
@@ -510,6 +537,8 @@ export class AsyncScribeService extends Service {
    - 只对极少数核心主角设 \`alwaysActive: true\`，其余一律 \`false\`（按需唤醒）。
 4. \`volumeTransition\`（模型判定换卷）：
    - 取消固定章数切卷！仅当本章**真正完成一个大阶段/核心矛盾收束、准备切换大舞台或开启新一卷**时，才把 \`shouldTransition\` 设为 \`true\` 并说明 \`reason\` 与刚落幕这一卷的 \`volumeTitle\`；
+   - 距上次换卷不足 3 章时默认暂缓，只有真正的大阶段跃迁才设 \`isMajorStageJump: true\` 跳过冷却；
+   - \`narrowProseWindow\` 和 \`compactPreviousChapters\` 默认开启。若新卷仍需两章全文或前章摘要仍需保留，分别设为 \`false\`；
    - 常规推进章一律设为 \`false\`！
 5. \`wovenReaderNoteIds\`：若待融入的读者轻纸条意图已在本章自然体现，返回对应 id；否则留空数组。
 
@@ -551,7 +580,10 @@ ${chapterContent}
   "volumeTransition": {
     "shouldTransition": false,
     "reason": "仅当本章真正收束一卷、下一章将开启新卷新舞台时填原因，否则留空",
-    "volumeTitle": "可选：刚落幕这一卷的简短卷名"
+    "volumeTitle": "可选：刚落幕这一卷的简短卷名",
+    "isMajorStageJump": false,
+    "narrowProseWindow": true,
+    "compactPreviousChapters": true
   }
 }`;
 
@@ -570,7 +602,7 @@ ${chapterContent}
       stablePrefixPrompt,
       dynamicUserPrompt,
       schemaHint:
-        '{ "chapterSummary": string, "chapterKeyQuotes"?: [{ quote, note? }], "codexUpserts": [{ category, title, summary, detail?, keyQuotes?, aliases?, status? }], "wovenReaderNoteIds": string[], "cliffhangerHook": string, "volumeTransition"?: { shouldTransition: boolean, reason?, volumeTitle? } }',
+        '{ "chapterSummary": string, "chapterKeyQuotes"?: [{ quote, note? }], "codexUpserts": [{ category, title, summary, detail?, keyQuotes?, aliases?, status? }], "wovenReaderNoteIds": string[], "cliffhangerHook": string, "volumeTransition"?: { shouldTransition: boolean, reason?, volumeTitle?, isMajorStageJump?, narrowProseWindow?, compactPreviousChapters? } }',
       maxTokens: 3600,
       maxRepairRetries: 1,
       lengthTruncationRetry: {
@@ -645,6 +677,9 @@ ${chapterContent}
         const volumeTransition: ScribeVolumeTransitionSignal | undefined = rawVt
           ? {
               shouldTransition: rawVt.shouldTransition === true,
+              isMajorStageJump: rawVt.isMajorStageJump === true,
+              narrowProseWindow: rawVt.narrowProseWindow !== false,
+              compactPreviousChapters: rawVt.compactPreviousChapters !== false,
               reason:
                 typeof rawVt.reason === 'string' && rawVt.reason.trim()
                   ? rawVt.reason.trim()
@@ -750,7 +785,6 @@ ${chapterContent}
 
       return {
         workspace: nextWorkspace,
-        compactionTriggered: false,
         volumeTransitionTriggered: false,
         addedCodexTitles: [],
         updatedCodexTitles: updatedQuoteCodexTitles,
@@ -819,80 +853,95 @@ ${chapterContent}
       nextSummaryEntry,
     ].sort((a, b) => a.chapterNumber - b.chapterNumber);
 
-    // 5. Model-driven volume transition (NO hardcoded 6-chapter cut!) + recoverable archival
-    const volumeTransitionTriggered = Boolean(extracted.data.volumeTransition?.shouldTransition);
-    let compactionTriggered = false;
-    let archivedVolume: ArchivedVolumeRecord | undefined;
+    // 5. Decide volume transition, the near-prose window, and archival independently.
+    const transition = extracted.data.volumeTransition;
+    const lastTransition = nextWorkspace.lastVolumeTransitionChapter;
+    const withinCooldown = typeof lastTransition === 'number' && chapterNumber - lastTransition < 3;
+    const volumeTransitionTriggered = transition?.shouldTransition === true &&
+      (!withinCooldown || transition.isMajorStageJump === true);
 
+    let foldCount = 0;
     if (volumeTransitionTriggered) {
-      // Narrow the immediately following chapter's recent-prose window to 1 chapter for a clean volume breath
-      nextWorkspace.recentProseWindowChapters = 1;
+      nextWorkspace.recentProseWindowChapters = transition.narrowProseWindow === false ? 2 : 1;
       nextWorkspace.lastVolumeTransitionChapter = chapterNumber;
-
-      if (nextWorkspace.recentSummaries.length >= 2) {
-        // Fold completed pre-transition chapters while retaining the transition chapter itself in recentSummaries
-        const foldCount = nextWorkspace.recentSummaries.length - 1;
-        const compacted = await this.compactVolume({
-          workspace: nextWorkspace,
-          currentChapterNumber: chapterNumber,
-          foldCount,
-          volumeTitle: extracted.data.volumeTransition?.volumeTitle,
-          transitionReason: extracted.data.volumeTransition?.reason,
-          archiveCodex: true,
-          signal,
-        });
-        nextWorkspace.volumeMilestonesMd = compacted.volumeMilestonesMd;
-        nextWorkspace.recentSummaries = compacted.remainingSummaries;
-        nextWorkspace.codex = compacted.compactedCodex;
-        nextWorkspace.archivedVolumes = [
-          ...(nextWorkspace.archivedVolumes ?? []),
-          compacted.archivedVolume,
-        ];
-        archivedVolume = compacted.archivedVolume;
-        telemetrySteps.push(...compacted.telemetrySteps);
-        compactionTriggered = true;
+      if (transition.compactPreviousChapters !== false) {
+        foldCount = nextWorkspace.recentSummaries.length - 1;
       }
     } else {
-      // On the regular chapter after a volume-transition opening, restore the normal 2-chapter window
-      if (
-        nextWorkspace.recentProseWindowChapters === 1 &&
-        chapterNumber > (nextWorkspace.lastVolumeTransitionChapter ?? 0)
-      ) {
+      if (nextWorkspace.recentProseWindowChapters === 1 && chapterNumber > (lastTransition ?? 0)) {
         nextWorkspace.recentProseWindowChapters = 2;
       }
-
-      // Extreme safety ceiling only for ultra-long single-volume runs (never narrows window or fakes volume shift)
-      if (nextWorkspace.recentSummaries.length >= AsyncScribeService.SAFETY_SUMMARY_CAP) {
-        const foldCount = nextWorkspace.recentSummaries.length - AsyncScribeService.SAFETY_KEEP_RECENT;
-        const compacted = await this.compactVolume({
-          workspace: nextWorkspace,
-          currentChapterNumber: chapterNumber,
-          foldCount,
-          transitionReason: 'long_volume_safety_archive',
-          archiveCodex: false,
-          signal,
-        });
-        nextWorkspace.volumeMilestonesMd = compacted.volumeMilestonesMd;
-        nextWorkspace.recentSummaries = compacted.remainingSummaries;
-        nextWorkspace.archivedVolumes = [
-          ...(nextWorkspace.archivedVolumes ?? []),
-          compacted.archivedVolume,
-        ];
-        archivedVolume = compacted.archivedVolume;
-        telemetrySteps.push(...compacted.telemetrySteps);
-        compactionTriggered = true;
+      if (!transition?.shouldTransition &&
+          nextWorkspace.recentSummaries.length >= AsyncScribeService.SAFETY_SUMMARY_CAP) {
+        foldCount = nextWorkspace.recentSummaries.length - AsyncScribeService.SAFETY_KEEP_RECENT;
       }
+    }
+
+    // A new volume boundary can extend an unfinished archive. A safety fold keeps the existing task.
+    const previousTask = nextWorkspace.pendingCompaction;
+    if (foldCount > 0 && (!previousTask || volumeTransitionTriggered)) {
+      const firstChapter = nextWorkspace.recentSummaries[0].chapterNumber;
+      nextWorkspace.pendingCompaction = {
+        id: previousTask?.id ?? `vol_${crypto.randomUUID().slice(0, 8)}`,
+        fromChapter: Math.min(previousTask?.fromChapter ?? firstChapter, firstChapter),
+        toChapter: nextWorkspace.recentSummaries[foldCount - 1].chapterNumber,
+        foldCount,
+        volumeTitle: volumeTransitionTriggered ? transition.volumeTitle : undefined,
+        transitionReason: volumeTransitionTriggered ? transition.reason : 'long_volume_safety_archive',
+        archiveCodex: volumeTransitionTriggered,
+      };
     }
 
     return {
       workspace: nextWorkspace,
-      compactionTriggered,
       volumeTransitionTriggered,
-      archivedVolume,
+      pendingCompaction: nextWorkspace.pendingCompaction,
       addedCodexTitles: merged.addedTitles,
       updatedCodexTitles: merged.updatedTitles,
       cliffhangerHook: extracted.data.cliffhangerHook,
       telemetrySteps,
+    };
+  }
+
+  async executeCompaction(params: {
+    workspace: StoryWorkspaceSnapshot;
+    task: PendingCompactionTask;
+    currentChapterNumber: number;
+    signal?: AbortSignal;
+  }): Promise<CompactionResult> {
+    const { workspace, currentChapterNumber, signal } = params;
+    const task = workspace.pendingCompaction ?? params.task;
+    if (task.id !== params.task.id) {
+      return { workspace, compactionTriggered: false, telemetrySteps: [] };
+    }
+
+    const toFold = workspace.recentSummaries.filter(
+      (summary) => summary.chapterNumber >= task.fromChapter && summary.chapterNumber <= task.toChapter,
+    );
+    const alreadyArchived = workspace.archivedVolumes?.some((volume) => volume.id === task.id);
+    if (alreadyArchived || !toFold.length || toFold.length !== task.foldCount ||
+        toFold.at(-1)?.chapterNumber !== task.toChapter ||
+        toFold.length >= workspace.recentSummaries.length) {
+      return {
+        workspace: { ...workspace, pendingCompaction: undefined },
+        compactionTriggered: false,
+        telemetrySteps: [],
+      };
+    }
+
+    const compacted = await this.compactVolume({ workspace, task, toFold, currentChapterNumber, signal });
+    return {
+      workspace: {
+        ...workspace,
+        pendingCompaction: undefined,
+        volumeMilestonesMd: compacted.volumeMilestonesMd,
+        recentSummaries: compacted.remainingSummaries,
+        codex: compacted.compactedCodex,
+        archivedVolumes: [...(workspace.archivedVolumes ?? []), compacted.archivedVolume],
+      },
+      compactionTriggered: true,
+      archivedVolume: compacted.archivedVolume,
+      telemetrySteps: compacted.telemetrySteps,
     };
   }
 
@@ -904,10 +953,8 @@ ${chapterContent}
   private async compactVolume(params: {
     workspace: StoryWorkspaceSnapshot;
     currentChapterNumber: number;
-    foldCount: number;
-    volumeTitle?: string;
-    transitionReason?: string;
-    archiveCodex: boolean;
+    task: PendingCompactionTask;
+    toFold: StoryWorkspaceSnapshot['recentSummaries'];
     signal?: AbortSignal;
   }): Promise<{
     volumeMilestonesMd: string;
@@ -916,18 +963,12 @@ ${chapterContent}
     archivedVolume: ArchivedVolumeRecord;
     telemetrySteps: StepTelemetry[];
   }> {
-    const {
-      workspace,
-      currentChapterNumber,
-      foldCount,
-      volumeTitle,
-      transitionReason,
-      archiveCodex,
-      signal,
-    } = params;
-    const safeFoldCount = Math.max(1, Math.min(foldCount, workspace.recentSummaries.length - 1));
-    const toFold = workspace.recentSummaries.slice(0, safeFoldCount);
-    const remainingSummaries = workspace.recentSummaries.slice(safeFoldCount);
+    const { workspace, currentChapterNumber, task, toFold, signal } = params;
+    const { volumeTitle, transitionReason, archiveCodex } = task;
+    const foldedNumbers = new Set(toFold.map((summary) => summary.chapterNumber));
+    const remainingSummaries = workspace.recentSummaries.filter(
+      (summary) => !foldedNumbers.has(summary.chapterNumber),
+    );
     const firstCh = toFold[0]?.chapterNumber ?? 1;
     const lastCh = toFold[toFold.length - 1]?.chapterNumber ?? currentChapterNumber;
     const prefixLabel = volumeTitle
@@ -1023,7 +1064,7 @@ ${workspace.volumeMilestonesMd || '（暂无）'}
       : workspace.codex;
 
     const archivedVolume: ArchivedVolumeRecord = {
-      id: `vol_${crypto.randomUUID().slice(0, 8)}`,
+      id: task.id,
       fromChapter: firstCh,
       toChapter: lastCh,
       volumeTitle: volumeTitle || undefined,

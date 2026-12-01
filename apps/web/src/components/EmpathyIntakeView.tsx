@@ -671,7 +671,7 @@ export const EmpathyIntakeView: React.FC<Props> = ({
           <FileText size={13} />
           {userExcerpt.trim()
             ? `已附参考原文 (${userExcerpt.trim().length}字)`
-            : '附参考原文'}
+            : '+ 贴几段你喜欢的原文（可选）'}
         </button>
       </div>
 

@@ -57,6 +57,40 @@ const STOP_TOKENS = new Set([
   '类似',
 ]);
 
+const INSPIRATION_DELIMITERS = /[\s,，、;；/|·《》〈〉『』“”"「」【】()（）+＋]+/;
+const CHINESE_CLAUSE_PARTICLES = new Set(['的', '里', '中', '与', '和', '、', '，', ',', '。', '！', '？']);
+const CHINESE_WORDS = new Intl.Segmenter('zh', { granularity: 'word' });
+
+function extractChineseSentenceTags(text: string): string[] | undefined {
+  const titles: string[] = [];
+  const remainder = text.replace(/《([^《》]+)》|〈([^〈〉]+)〉|『([^『』]+)』/g, (_, a, b, c) => {
+    titles.push(a ?? b ?? c);
+    return '，';
+  });
+  const clauses = remainder.split(/[，、,。！？]+/);
+  if (/[^\p{Script=Han}，、,。！？]/u.test(remainder) ||
+      (!clauses.some((clause) => clause.length > 14) && !(titles.length && remainder.length + titles.join('').length > 14))) {
+    return;
+  }
+
+  const tags = [...titles];
+  for (const clause of clauses) {
+    const trimmed = clause.replace(/^(?:(?:我想(?:看|写)?|我希望|想看|想写|帮我写|请写|类似|关于|比如)的?)+/, '');
+    let phrase = '';
+    for (const { segment } of CHINESE_WORDS.segment(trimmed)) {
+      const isParticle = CHINESE_CLAUSE_PARTICLES.has(segment);
+      if (isParticle || phrase.length + segment.length > 12) {
+        if (phrase.length >= 2 && !STOP_TOKENS.has(phrase)) tags.push(phrase);
+        phrase = '';
+      }
+      if (!isParticle) phrase += segment;
+    }
+    if (phrase.length >= 2 && !STOP_TOKENS.has(phrase)) tags.push(phrase);
+  }
+
+  return [...new Set(tags)].slice(0, 4);
+}
+
 export function extractInspirationKeywords(
   query?: string,
   extraWhispers?: string[],
@@ -69,12 +103,10 @@ export function extractInspirationKeywords(
     const trimmed = raw.trim();
     if (!trimmed) continue;
 
-    const parts = trimmed
-      .split(/[\s,，、;；/|·《》“”"「」【】()（）+＋]+/)
+    const candidates = extractChineseSentenceTags(trimmed) ?? trimmed
+      .split(INSPIRATION_DELIMITERS)
       .map((item) => item.trim())
       .filter((item) => item.length > 0 && !STOP_TOKENS.has(item));
-
-    const candidates = parts.length > 0 ? parts : [trimmed];
     for (const token of candidates) {
       const clean = token.length > 24 ? token.slice(0, 24) : token;
       const key = clean.toLowerCase();

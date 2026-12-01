@@ -31,6 +31,7 @@ export {
   getActiveRecentProseMode,
   getTargetRecentProseWindow,
   normalizeWorkspaceReferenceItems,
+  resolveWriterContextBudgetTokens,
   selectActiveCodexEntries,
   selectAdaptiveReferences,
   selectExcerptSegmentForBudget,
@@ -90,6 +91,7 @@ export { screenwriterPlugin, ScreenwriterService, type ScreenwriterBrief } from 
 export {
   buildReferenceBundle,
   BUILTIN_MODERN_CALIBRATION_PROFILES,
+  extractPublicCatalogQueries,
   extractPublicCatalogQuery,
   isCatalogMetaItem,
   isOriginalCalibrationItem,

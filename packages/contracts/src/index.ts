@@ -488,6 +488,18 @@ export interface ChapterScribeState {
   updatedAt: string;
 }
 
+export interface PendingCompactionTask {
+  id: string;
+  fromChapter: number;
+  toChapter: number;
+  foldCount: number;
+  volumeTitle?: string;
+  transitionReason?: string;
+  archiveCodex: boolean;
+  failedAt?: string;
+  errorMessage?: string;
+}
+
 export interface StoryWorkspaceSnapshot {
   version: 3;
   soulMd: string;
@@ -500,6 +512,7 @@ export interface StoryWorkspaceSnapshot {
   recentSummaries: RecentChapterSummary[];
   /** 可恢复的卷志归档（保留完整折叠前摘要与原话） */
   archivedVolumes?: ArchivedVolumeRecord[];
+  pendingCompaction?: PendingCompactionTask;
   /** 模型判定卷转换后的近章窗口大小：常规为 2 章，卷转换后紧邻新章收窄为 1 章 */
   recentProseWindowChapters?: 1 | 2;
   /** 最近一次触发卷转换的章节号 */

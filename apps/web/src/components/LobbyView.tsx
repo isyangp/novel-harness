@@ -53,7 +53,7 @@ export const LobbyView: React.FC<Props> = ({
 
   // Multi-select batch mode for private shelf
   const [multiSelect, setMultiSelect] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selection, setSelectedIds] = useState<string[]>([]);
   const [batchBusy, setBatchBusy] = useState(false);
 
   const curatedProjectIdSet = useMemo(() => {
@@ -65,11 +65,6 @@ export const LobbyView: React.FC<Props> = ({
     }
     return set;
   }, [curatedPicks]);
-
-  useEffect(() => {
-    const valid = new Set(projects.map((p) => p.id));
-    setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
-  }, [projects]);
 
   useEffect(() => {
     if (!openMenuId) return;
@@ -98,10 +93,20 @@ export const LobbyView: React.FC<Props> = ({
     : curatedPicks.slice(0, CURATED_FOLD_LIMIT);
   const hasMoreCurated = curatedPicks.length > CURATED_FOLD_LIMIT;
 
-  const visibleProjects = shelfExpanded
-    ? projects
-    : projects.slice(0, SHELF_FOLD_LIMIT);
+  const visibleProjects = useMemo(
+    () => shelfExpanded ? projects : projects.slice(0, SHELF_FOLD_LIMIT),
+    [projects, shelfExpanded],
+  );
   const hasMoreProjects = projects.length > SHELF_FOLD_LIMIT;
+  const visibleIds = useMemo(() => new Set(visibleProjects.map((project) => project.id)), [visibleProjects]);
+  const selectedIds = multiSelect ? selection.filter((id) => visibleIds.has(id)) : [];
+
+  useEffect(() => {
+    setSelectedIds((previous) => {
+      const visible = multiSelect ? previous.filter((id) => visibleIds.has(id)) : [];
+      return visible.length === previous.length ? previous : visible;
+    });
+  }, [multiSelect, visibleIds]);
 
   const toggleSelect = (projectId: string) => {
     setSelectedIds((prev) =>
@@ -174,7 +179,7 @@ export const LobbyView: React.FC<Props> = ({
               ? `已附参考原文（${userExcerpt.trim().length} 字）`
               : showExcerptBox
                 ? '收起参考原文'
-                : '+ 自贴一段参考原文（可选）'}
+                : '+ 贴几段你喜欢的原文（可选）'}
           </button>
         </div>
 
@@ -307,10 +312,7 @@ export const LobbyView: React.FC<Props> = ({
               type="button"
               className={`ghost-btn bordered ${multiSelect ? 'active' : ''}`}
               onClick={() => {
-                setMultiSelect((v) => {
-                  if (v) setSelectedIds([]);
-                  return !v;
-                });
+                setMultiSelect(!multiSelect);
                 setOpenMenuId(null);
               }}
             >
@@ -353,7 +355,11 @@ export const LobbyView: React.FC<Props> = ({
                   type="button"
                   className="subtle-btn compact danger"
                   disabled={selectedIds.length === 0 || batchBusy}
-                  onClick={() => void runBatch(() => onBatchDeleteProjects(selectedIds), true)}
+                  onClick={() => {
+                    if (window.confirm(`确定将这 ${selectedIds.length} 本书移出书架？`)) {
+                      void runBatch(() => onBatchDeleteProjects(selectedIds), true);
+                    }
+                  }}
                 >
                   <Trash2 size={13} /> 移出书架
                 </button>
@@ -498,7 +504,9 @@ export const LobbyView: React.FC<Props> = ({
                             className="row-menu-item danger"
                             onClick={() => {
                               setOpenMenuId(null);
-                              onDeleteProject(proj.id);
+                              if (window.confirm(`确定将《${proj.title}》移出书架？`)) {
+                                onDeleteProject(proj.id);
+                              }
                             }}
                           >
                             <Trash2 size={14} /> 移出书架

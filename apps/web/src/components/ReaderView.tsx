@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   CharacterSecretDiary,
   PresentationMode,
@@ -78,6 +78,38 @@ const WIDTH_OPTIONS = [
   { label: '舒', value: 940 },
 ];
 
+interface ReaderPage {
+  showHeading: boolean;
+  paragraphs: string[];
+}
+
+export function packReaderPages(params: {
+  paragraphs: Array<{ text: string; height: number }>;
+  pageHeight: number;
+  headingHeight: number;
+  epigraphHeight: number;
+}): { pages: ReaderPage[]; firstPageHeight: number } {
+  const { paragraphs, pageHeight, headingHeight, epigraphHeight } = params;
+  const firstPageHeight = Math.max(0, pageHeight - epigraphHeight);
+  const pages: ReaderPage[] = [{ showHeading: true, paragraphs: [] }];
+  let currentPage = pages[0];
+  let usedHeight = headingHeight;
+
+  for (const { text, height } of paragraphs) {
+    if (!text) continue;
+    const availableHeight = currentPage.showHeading ? firstPageHeight : pageHeight;
+    const canStartNextPage = currentPage.paragraphs.length > 0 || (epigraphHeight > 0 && currentPage.showHeading);
+    if (canStartNextPage && usedHeight + height > availableHeight) {
+      currentPage = { showHeading: false, paragraphs: [] };
+      pages.push(currentPage);
+      usedHeight = 0;
+    }
+    currentPage.paragraphs.push(text);
+    usedHeight += height;
+  }
+  return { pages, firstPageHeight };
+}
+
 function splitStreamMarkdown(raw: string): { title: string; paragraphs: string[] } {
   const cleaned = raw.replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/i, '').trimStart();
   const lines = cleaned.split('\n');
@@ -156,7 +188,9 @@ export const ReaderView: React.FC<Props> = ({
 
   // Paginated ("左右翻页") mode state — exact paragraph-packed pages (zero clipping / zero bleed)
   const [pageIndex, setPageIndex] = useState(0);
-  const [pages, setPages] = useState<Array<{ showHeading: boolean; paragraphs: string[] }>>([]);
+  const [pages, setPages] = useState<ReaderPage[]>([]);
+  const pendingLandOnLastPageRef = useRef<{ chapterId: string; branchId: string } | null>(null);
+  const [pageHeights, setPageHeights] = useState<{ first: number; regular: number }>();
   const measureBoxRef = useRef<HTMLDivElement | null>(null);
 
   const [scrolled, setScrolled] = useState(false);
@@ -164,12 +198,19 @@ export const ReaderView: React.FC<Props> = ({
   const isPaginated = readerPrefs.pageMode === 'paginated' && !streaming;
 
   const currentChapter = detail.chapters[activeIndex] ?? null;
-  const currentParagraphs = currentChapter
-    ? currentChapter.content
-        .split(/\n+/)
-        .map((p) => p.trim())
-        .filter(Boolean)
-    : [];
+  const currentParagraphs = useMemo(
+    () => currentChapter?.content.split(/\n+/).map((p) => p.trim()).filter(Boolean) ?? [],
+    [currentChapter?.content],
+  );
+  const branchId = detail.project.activeBranchId;
+  const showBookOpening = activeIndex === 0 || detail.chapters.length === 0;
+  const epigraph = detail.project.epigraph || detail.project.prelude?.evocativeQuote;
+  const epigraphBanner = (
+    <div className="reader-epigraph-banner">
+      <h1 className="reader-book-title">{detail.project.title}</h1>
+      {epigraph && <p className="reader-book-epigraph">{epigraph}</p>}
+    </div>
+  );
 
   useEffect(() => {
     const onScroll = () => setScrolled(window.scrollY > 24);
@@ -183,9 +224,12 @@ export const ReaderView: React.FC<Props> = ({
     }
   }, [detail.chapters.length, activeIndex]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const landing = pendingLandOnLastPageRef.current;
+    if (isPaginated && landing?.chapterId === currentChapter?.id && landing?.branchId === branchId) return;
+    pendingLandOnLastPageRef.current = null;
     setPageIndex(0);
-  }, [activeIndex, detail.project.activeBranchId, readerPrefs.pageMode]);
+  }, [currentChapter?.id, branchId, isPaginated]);
 
   // Deterministically pack heading + paragraphs into clean non-overlapping pages
   const computePages = useCallback(() => {
@@ -196,7 +240,8 @@ export const ReaderView: React.FC<Props> = ({
     const container = measureBoxRef.current;
     if (!container) return;
 
-    const maxPageHeight = Math.min(700, Math.max(400, window.innerHeight - 280));
+    const maxPageHeight = Math.min(700, Math.max(0, window.innerHeight - 280));
+    const bannerEl = container.querySelector<HTMLElement>('.reader-epigraph-banner');
     const headingEl = container.querySelector<HTMLElement>('[data-measure-heading]');
     const paraEls = Array.from(container.querySelectorAll<HTMLElement>('[data-measure-para]'));
 
@@ -207,49 +252,36 @@ export const ReaderView: React.FC<Props> = ({
       return el.getBoundingClientRect().height + mt + mb;
     };
 
-    const built: Array<{ showHeading: boolean; paragraphs: string[] }> = [];
-    let currentBucket: { showHeading: boolean; paragraphs: string[] } = {
-      showHeading: true,
-      paragraphs: [],
-    };
-    let usedHeight = headingEl ? outerHeight(headingEl) : 0;
-
-    paraEls.forEach((el, idx) => {
-      const text = currentParagraphs[idx];
-      if (!text) return;
-      const h = outerHeight(el);
-      if (currentBucket.paragraphs.length > 0 && usedHeight + h > maxPageHeight) {
-        built.push(currentBucket);
-        currentBucket = { showHeading: false, paragraphs: [text] };
-        usedHeight = h;
-      } else {
-        currentBucket.paragraphs.push(text);
-        usedHeight += h;
-      }
+    const { pages: builtPages, firstPageHeight } = packReaderPages({
+      paragraphs: paraEls.map((el, index) => ({ text: currentParagraphs[index], height: outerHeight(el) })),
+      pageHeight: maxPageHeight,
+      headingHeight: headingEl ? outerHeight(headingEl) : 0,
+      epigraphHeight: bannerEl ? outerHeight(bannerEl) : 0,
     });
-
-    if (currentBucket.showHeading || currentBucket.paragraphs.length > 0) {
-      built.push(currentBucket);
+    setPages(builtPages);
+    setPageHeights({ first: firstPageHeight, regular: maxPageHeight });
+    const landing = pendingLandOnLastPageRef.current;
+    if (landing?.chapterId === currentChapter.id && landing.branchId === branchId) {
+      pendingLandOnLastPageRef.current = null;
+      setPageIndex(builtPages.length - 1);
+    } else {
+      setPageIndex((prev) => Math.min(prev, builtPages.length - 1));
     }
-
-    const safePages = built.length > 0 ? built : [{ showHeading: true, paragraphs: currentParagraphs }];
-    setPages(safePages);
-    setPageIndex((prev) => Math.min(prev, safePages.length - 1));
-  }, [isPaginated, currentChapter, currentParagraphs.length]);
+  }, [isPaginated, currentChapter, currentParagraphs, branchId]);
 
   useLayoutEffect(() => {
     if (!isPaginated) return;
-    const raf = window.requestAnimationFrame(() => computePages());
+    computePages();
     window.addEventListener('resize', computePages);
     return () => {
-      window.cancelAnimationFrame(raf);
       window.removeEventListener('resize', computePages);
     };
   }, [
     isPaginated,
     computePages,
     activeIndex,
-    currentChapter?.id,
+    detail.project.title,
+    epigraph,
     readerPrefs.fontFamily,
     readerPrefs.fontSize,
     readerPrefs.lineHeight,
@@ -347,11 +379,13 @@ export const ReaderView: React.FC<Props> = ({
     if (pageIndex > 0) {
       setPageIndex((p) => p - 1);
     } else if (activeIndex > 0) {
-      setActiveIndex((idx) => idx - 1);
+      const previous = detail.chapters[activeIndex - 1];
+      if (!previous) return;
+      pendingLandOnLastPageRef.current = { chapterId: previous.id, branchId };
+      setActiveIndex(activeIndex - 1);
       setShowWhispers(false);
-      setPageIndex(0);
     }
-  }, [pageIndex, activeIndex]);
+  }, [pageIndex, activeIndex, detail.chapters, branchId]);
 
   const handleTurnNextPage = useCallback(() => {
     if (pageIndex < pageCount - 1) {
@@ -775,16 +809,7 @@ export const ReaderView: React.FC<Props> = ({
         onMouseUp={handleMouseUpProse}
       >
         {/* Serene Title Epigraph Banner on Chapter 1 (in scroll mode or page 1) */}
-        {(activeIndex === 0 || detail.chapters.length === 0) && (!isPaginated || pageIndex === 0) && (
-          <div className="reader-epigraph-banner">
-            <h1 className="reader-book-title">{detail.project.title}</h1>
-            {(detail.project.epigraph || detail.project.prelude?.evocativeQuote) && (
-              <p className="reader-book-epigraph">
-                {detail.project.epigraph || detail.project.prelude?.evocativeQuote}
-              </p>
-            )}
-          </div>
-        )}
+        {showBookOpening && (!isPaginated || pageIndex === 0) && epigraphBanner}
 
         {/* Live SSE Streaming View */}
         {streaming && (
@@ -845,6 +870,7 @@ export const ReaderView: React.FC<Props> = ({
               <div className="paginated-shell">
                 {/* Invisible layout measurer matching exact prose width & typography */}
                 <div ref={measureBoxRef} className="paginated-measurer" aria-hidden="true">
+                  {showBookOpening && epigraphBanner}
                   <h2 className="chapter-heading" data-measure-heading="true">
                     {currentChapter.title}
                   </h2>
@@ -858,7 +884,10 @@ export const ReaderView: React.FC<Props> = ({
                 </div>
 
                 {/* Active discrete page — zero horizontal clipping or neighbor bleed */}
-                <div className="paginated-page-frame">
+                <div
+                  className="paginated-page-frame"
+                  style={{ minHeight: pageIndex === 0 ? pageHeights?.first : pageHeights?.regular }}
+                >
                   {activePage.showHeading && (
                     <h2 className="chapter-heading">{currentChapter.title}</h2>
                   )}

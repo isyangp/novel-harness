@@ -19,11 +19,13 @@ import '@novel-harness/kernel';
 import { invokeStructuredJson } from '../utils/llmJson.js';
 import {
   buildReferenceBundle,
+  formatOriginalCalibrationItem,
   isCatalogMetaItem,
   isOriginalCalibrationItem,
   isProseReferenceItem,
   isRealProseReferenceItem,
   REFERENCE_ITEM_KINDS,
+  resolveOriginalCalibrationFallbackEnabled,
 } from './referenceBundle.js';
 
 declare module '@deepseek-ai/cordis' {
@@ -74,6 +76,10 @@ export interface CommitIntakeParams {
 const DEFAULT_ALLOW_SKIP_LABEL = '随缘，直接翻开第一页';
 const DEFAULT_MAX_ROUNDS = 4;
 const VALID_QUESTION_KINDS = new Set<IntakeQuestionKind>(['single', 'multi', 'rank', 'text']);
+
+export function throwIfIntakeAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+}
 
 function extractFirstHttpUrl(raw?: string): string | undefined {
   if (!raw) return undefined;
@@ -1792,7 +1798,9 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'intake')}
       const nextExcerpt = params.userExcerpt.trim() || undefined;
       if (nextExcerpt !== session.userExcerpt) {
         session.userExcerpt = nextExcerpt;
-        session.referenceBundle = await buildReferenceBundle(session.sourceQuery, nextExcerpt);
+        session.referenceBundle = await buildReferenceBundle(session.sourceQuery, nextExcerpt, {
+          previousBundle: session.referenceBundle,
+        });
         session.referenceSources = extractReferenceSources(session.referenceBundle);
       }
     }
@@ -1899,9 +1907,89 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '（读者上一轮未做�
     };
   }
 
+  private async generateCraftExemplar(
+    committed: CommittedIntakePayload,
+    parentSignal?: AbortSignal,
+  ): Promise<void> {
+    throwIfIntakeAborted(parentSignal);
+    const flag = process.env.NOVEL_HARNESS_DYNAMIC_CALIBRATION?.trim().toLowerCase();
+    if (!resolveOriginalCalibrationFallbackEnabled() || flag === '0' || flag === 'false' || flag === 'off' ||
+        committed.referenceBundle.items.some(isRealProseReferenceItem)) return;
+
+    const controller = new AbortController();
+    const signal = parentSignal
+      ? AbortSignal.any([parentSignal, controller.signal])
+      : controller.signal;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      const router = this.ctx.modelRouter;
+      if (router.getRouteForRole('prose_renderer').providerType === 'standin' || signal.aborted) return;
+
+      const characterNames = committed.workspace.codex
+        .filter((entry) => entry.category === 'character')
+        .map((entry) => entry.title.trim())
+        .filter((name) => name.length >= 2);
+      const deadline = new Promise<undefined>((resolve) => {
+        onAbort = () => resolve(undefined);
+        signal.addEventListener('abort', onAbort, { once: true });
+        timer = setTimeout(() => controller.abort(), 15_000);
+      });
+      const result = await Promise.race([
+        deadline,
+        router.invoke({
+          pluginId: 'crew.empathy-intake.craft-exemplar',
+          role: 'prose_renderer',
+          stablePrefixPrompt: `根据已确认的语感、节奏与张力目标写两段独立的原创试音，共 1000～1600 字。
+分别以【样带一·节奏与气韵】和【样带二·对话与张力】开头，直接输出纯文本。
+两段均须使用与本书人物、情节和场景完全无关的临时人物和独立场景。不得提及或复用本书人名。
+不得模仿或复制任何受版权保护作品的情节、人名或引文。仅写具体感官叙事与对话，禁止元评论、技法解释、抽象说教或围栏。`,
+          dynamicUserPrompt: `确认的创作简报：
+${committed.creativeBrief}
+
+创作基调：
+${committed.workspace.soulMd}
+
+禁用人名：${characterNames.join('、') || '本书所有人物姓名'}`,
+          jsonMode: false,
+          maxTokens: 1600,
+          signal,
+        }),
+      ]);
+      if (!result || result.usedStandIn || signal.aborted) return;
+      const text = result.text.replace(/^[\t ]*```[^\r\n]*$/gm, '').replace(/```/g, '').trim();
+      const screened = text.normalize('NFKC').toLowerCase();
+      if (text.length < 260 ||
+          characterNames.some((name) => screened.includes(name.normalize('NFKC').toLowerCase()))) return;
+
+      const item = formatOriginalCalibrationItem({
+        title: '专属技法试音',
+        text,
+        origin: 'dynamic_craft_exemplar',
+      });
+      if (!item) return;
+      item.source = 'original_calibration:dynamic_craft_exemplar | material=synthetic_optional | 非原著原文';
+      const bundle = {
+        ...committed.referenceBundle,
+        items: [...committed.referenceBundle.items.filter((ref) => !isOriginalCalibrationItem(ref)), item],
+      };
+      committed.referenceBundle = bundle;
+      committed.workspace.referenceBundle = bundle;
+      committed.referenceSources = extractReferenceSources(bundle);
+      committed.telemetrySteps.push(result.telemetry);
+    } catch {
+      // Optional calibration must not prevent the committed book from opening.
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+      throwIfIntakeAborted(parentSignal);
+    }
+  }
+
   async commitIntake(
     params: CommitIntakeParams,
   ): Promise<{ session?: EmpathyIntakeSession; committed: CommittedIntakePayload }> {
+    throwIfIntakeAborted(params.signal);
     const session = params.sessionId ? this.sessions.get(params.sessionId) : undefined;
     const sourceQuery = session?.sourceQuery || params.queryFallback?.trim() || '长夜灯火';
     const effectiveUserExcerpt =
@@ -1915,7 +2003,9 @@ ${historyLines.length > 0 ? historyLines.join('\n') : '（读者上一轮未做�
       !referenceBundle ||
       (params.userExcerpt !== undefined && effectiveUserExcerpt !== session?.userExcerpt)
     ) {
-      referenceBundle = await buildReferenceBundle(sourceQuery, effectiveUserExcerpt);
+      referenceBundle = await buildReferenceBundle(sourceQuery, effectiveUserExcerpt, {
+        previousBundle: referenceBundle,
+      });
       if (session) {
         session.userExcerpt = effectiveUserExcerpt;
         session.referenceBundle = referenceBundle;
@@ -2115,6 +2205,9 @@ ${formatReferenceBundleForPrompt(referenceBundle, 'commit')}
       },
       telemetrySteps: res.telemetrySteps,
     };
+
+    await this.generateCraftExemplar(committed, params.signal);
+    throwIfIntakeAborted(params.signal);
 
     if (session) {
       session.prelude = {
