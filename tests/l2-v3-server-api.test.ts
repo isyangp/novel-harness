@@ -111,4 +111,51 @@ describe('L2 v3.0 服务端 API 闭环：共情采风、SSE 流式吐字、默�
       await handle.close();
     }
   });
+
+  it('强制本地环回同源与 Host 校验，拦截跨站 API / 预检 / DNS 重绑定请求', async () => {
+    const handle = await createNovelHarnessServer({ listen: false, port: 3480, dbPath: ':memory:' });
+    try {
+      // No Origin (CLI/curl) succeeds without wildcard CORS
+      const cliRes = await handle.dispatch('GET', '/api/catalog');
+      expect(cliRes.status).toBe(200);
+      expect(cliRes.headers['access-control-allow-origin']).toBeUndefined();
+
+      // Same-origin loopback succeeds and reflects exact validated Origin
+      const sameOrigin = await handle.dispatch('GET', '/api/catalog', undefined, {
+        Origin: 'http://127.0.0.1:3480',
+        Host: '127.0.0.1:3480',
+      });
+      expect(sameOrigin.status).toBe(200);
+      expect(sameOrigin.headers['access-control-allow-origin']).toBe('http://127.0.0.1:3480');
+
+      // Cross-origin preflight & mutations are rejected with 403 and no CORS allow header
+      const badPreflight = await handle.dispatch('OPTIONS', '/api/runtime/config', undefined, {
+        Origin: 'https://evil.example',
+      });
+      expect(badPreflight.status).toBe(403);
+      expect(badPreflight.headers['access-control-allow-origin']).toBeUndefined();
+
+      const badPut = await handle.dispatch(
+        'PUT',
+        '/api/runtime/config',
+        { lookAheadEnabled: false },
+        { Origin: 'https://evil.example' },
+      );
+      expect(badPut.status).toBe(403);
+
+      // Cross-site Fetch Metadata without Origin header is also blocked
+      const crossSite = await handle.dispatch('GET', '/api/projects', undefined, {
+        'Sec-Fetch-Site': 'cross-site',
+      });
+      expect(crossSite.status).toBe(403);
+
+      // Non-loopback Host header (DNS rebinding) is rejected with 403
+      const rebind = await handle.dispatch('GET', '/api/catalog', undefined, {
+        Host: 'evil.example:3480',
+      });
+      expect(rebind.status).toBe(403);
+    } finally {
+      await handle.close();
+    }
+  });
 });

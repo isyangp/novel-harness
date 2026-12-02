@@ -16,6 +16,7 @@ export {
 export {
   asyncScribePlugin,
   AsyncScribeService,
+  MIN_CHAPTERS_FOR_VOLUME_TRANSITION,
   mergeCodexUpserts,
   restoreArchivedVolume,
   verifyQuoteAgainstProse,

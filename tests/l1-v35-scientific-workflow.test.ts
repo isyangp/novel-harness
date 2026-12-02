@@ -658,7 +658,7 @@ describe('Writer context budget', () => {
 });
 
 describe('Stage-separated memory', () => {
-  it('enforces cooldown and lets a major jump keep both recent chapters and skip compaction', async () => {
+  it('counts eight new chapters from the transition immediately after the legacy archive', async () => {
     const kernel = await openKernel();
     let volumeTransition: ScribeVolumeTransitionSignal = { shouldTransition: true };
     const invoker = vi.fn(async (_req: ModelInvocationRequest) => extraction(volumeTransition));
@@ -666,30 +666,36 @@ describe('Stage-separated memory', () => {
     kernel.router.setCustomInvoker(invoker);
     try {
       const scribe = kernel.ctx.asyncScribe;
-      const params = { workspace: workspaceWithSummaries(4), chapterNumber: 5, chapterTitle: '旧址', chapterContent: '她推开了木门。' };
-      params.workspace.lastVolumeTransitionChapter = 4;
+      const workspace = workspaceWithSummaries(14);
+      // An older volume was restored while the later archive (chapters 5–7) is still folded.
+      workspace.archivedVolumes = [{
+        id: 'vol_2', fromChapter: 5, toChapter: 7, milestone: '旧渡口结案。',
+        summaries: workspace.recentSummaries.splice(4, 3), archivedAt: '2026-01-01',
+      }];
+      const params = { workspace, chapterNumber: 15, chapterTitle: '旧址', chapterContent: '她推开了木门。' };
 
       const suppressed = await scribe.extractChapterMemory(params);
       expect(suppressed.volumeTransitionTriggered).toBe(false);
-      expect(suppressed.workspace.lastVolumeTransitionChapter).toBe(4);
+      expect(suppressed.workspace.lastVolumeTransitionChapter).toBeUndefined();
       expect(suppressed.workspace.recentProseWindowChapters).toBe(2);
       expect(suppressed.pendingCompaction).toBeUndefined();
 
       volumeTransition = {
         shouldTransition: true, isMajorStageJump: true, narrowProseWindow: false, compactPreviousChapters: false,
       };
-      const major = await scribe.extractChapterMemory(params);
+      const eligible = { ...params, workspace: suppressed.workspace, chapterNumber: 16 };
+      const major = await scribe.extractChapterMemory(eligible);
       expect(major.volumeTransitionTriggered).toBe(true);
-      expect(major.workspace.lastVolumeTransitionChapter).toBe(5);
+      expect(major.workspace.lastVolumeTransitionChapter).toBe(16);
       expect(major.workspace.recentProseWindowChapters).toBeUndefined();
       expect(major.pendingCompaction).toBeUndefined();
 
       volumeTransition = { shouldTransition: true, narrowProseWindow: false };
-      const next = await scribe.extractChapterMemory({ ...params, chapterNumber: 7 });
+      const next = await scribe.extractChapterMemory(eligible);
       expect(next.volumeTransitionTriggered).toBe(true);
       expect(next.workspace.recentProseWindowChapters).toBeUndefined();
-      expect(next.pendingCompaction).toMatchObject({ fromChapter: 1, toChapter: 4, foldCount: 4, archiveCodex: true });
-      expect(next.workspace.recentSummaries).toHaveLength(5);
+      expect(next.pendingCompaction).toMatchObject({ fromChapter: 1, toChapter: 15, foldCount: 12, archiveCodex: true });
+      expect(next.workspace.recentSummaries).toHaveLength(13);
       expect(invoker.mock.calls.map(([req]) => req.pluginId)).toEqual(Array(3).fill('harness.async-scribe.extract'));
     } finally {
       await kernel.stop();
@@ -745,7 +751,7 @@ describe('Stage-separated memory', () => {
     kernel.router.setCustomInvoker(async (req) => req.pluginId === 'harness.async-scribe.extract'
       ? extraction({ shouldTransition: true, volumeTitle: '新渡口', reason: '渡口旧案正式收束。' })
       : { text: JSON.stringify({ milestone: '送信人在旧码头找到原始收据，钥匙最后仍由码头工人保管。' }) });
-    const workspace = workspaceWithSummaries(4);
+    const workspace = workspaceWithSummaries(9);
     workspace.lastVolumeTransitionChapter = 2;
     const previousTask = {
       id: 'vol_pending', fromChapter: 1, toChapter: 1, foldCount: 1, archiveCodex: false,
@@ -755,21 +761,21 @@ describe('Stage-separated memory', () => {
     try {
       const scribe = kernel.ctx.asyncScribe;
       const memory = await scribe.extractChapterMemory({
-        workspace, chapterNumber: 5, chapterTitle: '新渡口', chapterContent: '她推开了木门。',
+        workspace, chapterNumber: 10, chapterTitle: '新渡口', chapterContent: '她推开了木门。',
       });
       expect(memory.volumeTransitionTriggered).toBe(true);
-      expect(memory.workspace.lastVolumeTransitionChapter).toBe(5);
+      expect(memory.workspace.lastVolumeTransitionChapter).toBe(10);
       expect(memory.pendingCompaction).toEqual({
-        id: previousTask.id, fromChapter: 1, toChapter: 4, foldCount: 4, archiveCodex: true,
+        id: previousTask.id, fromChapter: 1, toChapter: 9, foldCount: 9, archiveCodex: true,
         volumeTitle: '新渡口', transitionReason: '渡口旧案正式收束。',
       });
       const archive = await scribe.executeCompaction({
-        workspace: memory.workspace, task: previousTask, currentChapterNumber: 5,
+        workspace: memory.workspace, task: previousTask, currentChapterNumber: 10,
       });
       expect(archive.compactionTriggered).toBe(true);
       expect(archive.archivedVolume?.volumeTitle).toBe('新渡口');
-      expect(archive.archivedVolume?.summaries.map(({ chapterNumber }) => chapterNumber)).toEqual([1, 2, 3, 4]);
-      expect(archive.workspace.recentSummaries.map(({ chapterNumber }) => chapterNumber)).toEqual([5]);
+      expect(archive.archivedVolume?.summaries.map(({ chapterNumber }) => chapterNumber)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      expect(archive.workspace.recentSummaries.map(({ chapterNumber }) => chapterNumber)).toEqual([10]);
       expect(archive.workspace.codex[0].status).toBe('archived');
       expect(archive.workspace.pendingCompaction).toBeUndefined();
     } finally {
@@ -784,7 +790,9 @@ describe('Stage-separated memory', () => {
       const crew = kernel.ctx.storyCrew;
       const { project } = await crew.commitEmpathyIntake({ queryFallback: '雨夜留灯', skipAll: true });
       const branchId = project.activeBranchId;
-      await crew.produceNextChapter(project.id);
+      for (let n = 1; n <= 7; n++) {
+        await crew.produceNextChapter(project.id);
+      }
       const keyQuote = '别等潮水盖过第三道石阶。';
       const scribe = kernel.ctx.asyncScribe;
       vi.spyOn(scribe, 'extractChapterMemory').mockRejectedValueOnce(new Error('scribe unavailable'));
@@ -824,8 +832,8 @@ describe('Stage-separated memory', () => {
       expect(atCompaction.chapter).toMatchObject({ id: head.id, scribeState: { status: 'completed' } });
       expect(activeAtCompaction).toEqual(atCompaction.chapter?.worldSnapshot.workspace);
       expect(activeAtCompaction?.pendingScribeBackfill).toBeUndefined();
-      expect(activeAtCompaction?.recentSummaries[1]).toMatchObject({
-        chapterNumber: 2, summary: expect.stringContaining('核对了收据'), keyQuotes: [{ quote: keyQuote }],
+      expect(activeAtCompaction?.recentSummaries[7]).toMatchObject({
+        chapterNumber: 8, summary: expect.stringContaining('核对了收据'), keyQuotes: [{ quote: keyQuote }],
       });
       expect(activeAtCompaction?.codex).toEqual(expect.arrayContaining([expect.objectContaining({ title: '罗师傅' })]));
       expect(retried.revision).toBe(canon.getBranchRevision(branchId));
@@ -849,8 +857,8 @@ describe('Stage-separated memory', () => {
       } else {
         expect(retried.workspace).toEqual(canon.getChapter(head.id)?.worldSnapshot.workspace);
         expect(retried.workspace.pendingCompaction).toBeUndefined();
-        expect(retried.workspace.recentSummaries.map(({ chapterNumber }) => chapterNumber)).toEqual([2]);
-        expect(archives).toMatchObject([{ chapterNumber: 2, payload: { chapterId: head.id } }]);
+        expect(retried.workspace.recentSummaries.map(({ chapterNumber }) => chapterNumber)).toEqual([8]);
+        expect(archives).toMatchObject([{ chapterNumber: 8, payload: { chapterId: head.id } }]);
       }
     } finally {
       await kernel.stop();
@@ -866,7 +874,9 @@ describe('Stage-separated memory', () => {
       const branchId = project.activeBranchId;
       const dispatch = vi.spyOn(kernel.ctx.adaptiveDispatcher, 'maybeUpdateWhisper');
       const lookAhead = vi.spyOn(crew, 'triggerLookAhead');
-      const first = await crew.produceNextChapter(project.id);
+      for (let n = 1; n <= 7; n++) {
+        await crew.produceNextChapter(project.id);
+      }
       let failedOnce = false;
       let stageOneDuringCompaction: ReturnType<typeof kernel.canon.getChapter> = null;
       kernel.router.applyGlobalProvider('agent_bridge', 'test-cold-path');
@@ -879,7 +889,7 @@ describe('Stage-separated memory', () => {
             };
           case 'harness.async-scribe.extract': {
             const chapterNumber = Number(req.dynamicUserPrompt.match(/完稿的第 (\d+) 章/)?.[1]);
-            return extraction({ shouldTransition: chapterNumber === 2 }, keyQuote);
+            return extraction({ shouldTransition: chapterNumber === 8 }, keyQuote);
           }
           case 'harness.async-scribe.compact': {
             if (!failedOnce) {
@@ -897,43 +907,43 @@ describe('Stage-separated memory', () => {
         }
       });
 
-      const second = await crew.produceNextChapter(project.id);
-      const persisted = kernel.canon.getChapter(second.id)!;
+      const eighth = await crew.produceNextChapter(project.id);
+      const persisted = kernel.canon.getChapter(eighth.id)!;
       const workspace = persisted.worldSnapshot.workspace!;
       expect(stageOneDuringCompaction).toMatchObject({
-        id: second.id,
+        id: eighth.id,
         scribeState: { status: 'completed' },
         worldSnapshot: { workspace: {
-          recentSummaries: expect.arrayContaining([{ chapterNumber: 2, title: second.title, summary: expect.any(String),
-            keyQuotes: expect.arrayContaining([expect.objectContaining({ quote: keyQuote, chapterId: second.id })]) }]),
+          recentSummaries: expect.arrayContaining([{ chapterNumber: 8, title: eighth.title, summary: expect.any(String),
+            keyQuotes: expect.arrayContaining([expect.objectContaining({ quote: keyQuote, chapterId: eighth.id })]) }]),
           codex: expect.arrayContaining([expect.objectContaining({ title: '罗师傅' })]),
         } },
       });
-      expect(workspace.recentSummaries.map(({ chapterNumber }) => chapterNumber)).toEqual([1, 2]);
+      expect(workspace.recentSummaries.map(({ chapterNumber }) => chapterNumber)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
       expect(workspace.codex.find((entry) => entry.title === '罗师傅')?.keyQuotes?.[0].quote).toBe(keyQuote);
       expect(workspace.pendingCompaction).toMatchObject({
-        fromChapter: 1, toChapter: 1, foldCount: 1, archiveCodex: true,
+        fromChapter: 1, toChapter: 7, foldCount: 7, archiveCodex: true,
         failedAt: expect.any(String), errorMessage: expect.stringContaining('injected compaction failure'),
       });
       expect(persisted.compactionTriggered).toBe(false);
       expect(persisted.volumeTransitionTriggered).toBe(true);
-      expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({ chapterNumber: 2 }));
-      expect(lookAhead).toHaveBeenLastCalledWith(project.id, branchId, expect.objectContaining({ id: second.id }));
+      expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({ chapterNumber: 8 }));
+      expect(lookAhead).toHaveBeenLastCalledWith(project.id, branchId, expect.objectContaining({ id: eighth.id }));
       expect(kernel.canon.getRecentEvents(project.id).filter((event) => event.type === 'VOLUME_COMPACTED')).toHaveLength(0);
 
-      const third = await crew.produceNextChapter(project.id);
-      const recovered = kernel.canon.getChapter(third.id)!;
+      const ninth = await crew.produceNextChapter(project.id);
+      const recovered = kernel.canon.getChapter(ninth.id)!;
       const recoveredWs = recovered.worldSnapshot.workspace!;
       expect(recovered.compactionTriggered).toBe(true);
       expect(recovered.volumeTransitionTriggered).toBe(false);
       expect(recoveredWs.pendingCompaction).toBeUndefined();
-      expect(recoveredWs.recentSummaries.map(({ chapterNumber }) => chapterNumber)).toEqual([2, 3]);
+      expect(recoveredWs.recentSummaries.map(({ chapterNumber }) => chapterNumber)).toEqual([8, 9]);
       expect(recoveredWs.archivedVolumes?.[0]).toMatchObject({
         id: workspace.pendingCompaction?.id,
-        summaries: [{ chapterNumber: first.chapterNumber }],
+        summaries: [1, 2, 3, 4, 5, 6, 7].map(chapterNumber => ({ chapterNumber })),
       });
       expect(kernel.canon.getRecentEvents(project.id).filter((event) => event.type === 'VOLUME_COMPACTED'))
-        .toMatchObject([{ chapterNumber: 3, payload: { archivedVolumeId: workspace.pendingCompaction?.id } }]);
+        .toMatchObject([{ chapterNumber: 9, payload: { archivedVolumeId: workspace.pendingCompaction?.id } }]);
     } finally {
       await kernel.stop();
     }

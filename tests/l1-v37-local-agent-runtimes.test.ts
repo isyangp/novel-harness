@@ -395,6 +395,161 @@ describe('V3.7 Local Subscription Agent Runtimes (Codex / Antigravity / dsh)', (
     }
   });
 
+  it('rejects partial CLI output when a reconnect diagnostic is followed by a zero exit without turn.completed', async () => {
+    const binaryPath = createExecutableNodeWrapper('mock-codex-truncated', `
+      console.log(JSON.stringify({ type: 'item.delta', delta: '残文' }));
+      console.log(JSON.stringify({ type: 'error', message: 'Reconnecting... 2/5' }));
+      process.exitCode = 0;
+    `);
+    const kernel = new NovelHarnessKernel({ dbPath: ':memory:' });
+    try {
+      kernel.router.updateConfig({ providers: [{
+        id: 'codex_cli', name: 'Codex', type: 'codex_cli', defaultModel: 'codex-default',
+        binaryPath, runtimeMode: 'cli', enabled: true,
+      }] });
+      kernel.router.applyGlobalProvider('codex_cli');
+      const chunks: string[] = [];
+      await expect(kernel.router.invokeStream({
+        pluginId: 'test.codex.truncated', role: 'prose_renderer', stablePrefixPrompt: 'sys', dynamicUserPrompt: '续写',
+      }, { onToken: delta => chunks.push(delta) })).rejects.toThrow('Reconnecting... 2/5');
+      expect(chunks).toEqual(['残文']);
+    } finally {
+      await kernel.stop();
+    }
+  });
+
+  it('rejects partial CLI JSONL output on clean EOF (exit 0) when turn.completed is missing', async () => {
+    const binaryPath = createExecutableNodeWrapper('mock-codex-clean-eof', `
+      console.log(JSON.stringify({ type: 'item.delta', delta: '半截正文' }));
+      process.exitCode = 0;
+    `);
+    const kernel = new NovelHarnessKernel({ dbPath: ':memory:' });
+    try {
+      kernel.router.updateConfig({ providers: [{
+        id: 'codex_cli', name: 'Codex', type: 'codex_cli', defaultModel: 'codex-default',
+        binaryPath, runtimeMode: 'cli', enabled: true,
+      }] });
+      kernel.router.applyGlobalProvider('codex_cli');
+      const chunks: string[] = [];
+      await expect(kernel.router.invokeStream({
+        pluginId: 'test.codex.clean_eof', role: 'prose_renderer', stablePrefixPrompt: 'sys', dynamicUserPrompt: '续写',
+      }, { onToken: delta => chunks.push(delta) })).rejects.toThrow('turn.completed');
+      expect(chunks).toEqual(['半截正文']);
+    } finally {
+      await kernel.stop();
+    }
+  });
+
+  it.each(['app_server', 'cli'] as const)('renews Codex %s deadlines only for retryable notifications, within the overall timeout', async (runtimeMode) => {
+    const binaryPath = createExecutableNodeWrapper('mock-codex-reconnect', `
+      import readline from 'node:readline';
+      const appServer = process.argv.includes('app-server');
+      const send = event => console.log(JSON.stringify(event));
+      const run = prompt => {
+        const notify = (willRetry, item = false) => {
+          const error = { message: 'Reconnecting... 2/5' };
+          if (appServer) send({ method: 'error', params: { threadId: 't', turnId: 'u', error, willRetry } });
+          else if (item) send({ type: 'item.completed', item: { type: 'error', message: 'Connection reset', willRetry } });
+          else send({ type: 'error', ...error });
+        };
+        const delta = text => send(appServer
+          ? { method: 'item/agentMessage/delta', params: { delta: text } }
+          : { type: 'item.delta', delta: text });
+        if (prompt.includes('FATAL')) {
+          if (appServer) notify(prompt.includes('UNSPECIFIED') ? undefined : false);
+          else send({ type: 'turn.failed', error: { message: 'Model unavailable' } });
+          setInterval(() => {}, 1000);
+          return;
+        }
+        if (prompt.includes('NO_RETRY')) {
+          delta('上');
+          const timer = setInterval(() => send({ type: 'error', message: 'Reconnecting... 2/5', willRetry: false }), 100);
+          setTimeout(() => {
+            clearInterval(timer);
+            send({ type: 'turn.completed' });
+          }, 1100);
+          return;
+        }
+        if (prompt.includes('EXIT')) {
+          send({ type: 'error', message: 'Connection closed unexpectedly' });
+          if (prompt.includes('COMPLETED')) {
+            delta('完成');
+            send({ type: 'turn.completed' });
+          }
+          process.exitCode = 1;
+          return;
+        }
+        if (prompt.includes('ENDLESS')) {
+          setInterval(() => notify(true), 50);
+          return;
+        }
+        if (!appServer) send({ type: 'error', message: 'Ignoring deprecated config option' });
+        notify(true);
+        setTimeout(() => notify(true), 600);
+        setTimeout(() => delta('上'), 1200);
+        setTimeout(() => notify(true, true), 1550);
+        setTimeout(() => {
+          delta('下');
+          send(appServer
+            ? { method: 'turn/completed', params: { turn: { id: 'u', status: 'completed' } } }
+            : { type: 'turn.completed' });
+        }, 1900);
+      };
+      if (appServer) {
+        readline.createInterface({ input: process.stdin }).on('line', line => {
+          const msg = JSON.parse(line);
+          if (msg.method === 'initialize') send({ id: msg.id, result: {} });
+          if (msg.method === 'thread/start') send({ id: msg.id, result: { thread: { id: 't' } } });
+          if (msg.method === 'turn/start') {
+            send({ id: msg.id, result: { turn: { id: 'u' } } });
+            run(msg.params.input[0].text);
+          }
+        });
+      } else {
+        let prompt = '';
+        process.stdin.setEncoding('utf8').on('data', chunk => { prompt += chunk; });
+        process.stdin.on('end', () => run(prompt));
+      }
+    `);
+    const kernel = new NovelHarnessKernel({ dbPath: ':memory:' });
+    try {
+      kernel.router.updateConfig({ providers: [{
+        id: 'codex_cli', name: 'Codex', type: 'codex_cli', defaultModel: 'codex-default',
+        binaryPath, runtimeMode, enabled: true,
+      }] });
+      kernel.router.applyGlobalProvider('codex_cli');
+      kernel.router.setProviderRuntimeOptions({
+        // Doubling the request timeout exceeds the maximum Node timer delay.
+        requestTimeoutMs: 2_000_000_000, streamFirstTokenTimeoutMs: 1000, streamIdleTimeoutMs: 550,
+      });
+      const chunks: string[] = [];
+      const stream = (dynamicUserPrompt: string, timeoutMs?: number) => kernel.router.invokeStream({
+        pluginId: 'test.codex.reconnect', role: 'prose_renderer',
+        stablePrefixPrompt: 'sys', dynamicUserPrompt, timeoutMs,
+      }, { onToken: delta => chunks.push(delta) });
+
+      await expect(stream('RECOVER')).resolves.toMatchObject({ text: '上下' });
+      expect(chunks).toEqual(['上', '下']);
+      if (runtimeMode === 'cli') {
+        await expect(stream('FATAL')).rejects.toThrow('Model unavailable');
+        await expect(stream('EXIT')).rejects.toThrow('Connection closed unexpectedly');
+        await expect(stream('COMPLETED_EXIT')).resolves.toMatchObject({ text: '完成' });
+        await expect(stream('NO_RETRY')).rejects.toMatchObject({
+          category: 'timeout', message: expect.stringContaining('流式空闲超时'),
+        });
+      } else {
+        for (const prompt of ['FATAL', 'FATAL_UNSPECIFIED']) {
+          await expect(stream(prompt)).rejects.toThrow('Reconnecting... 2/5');
+        }
+      }
+      await expect(stream('ENDLESS', 500)).rejects.toMatchObject({
+        category: 'timeout', message: expect.stringContaining('总超时'),
+      });
+    } finally {
+      await kernel.stop();
+    }
+  });
+
   it('4. Antigravity CLI (agy stream-json) enforces safe sandbox flags, streams text_delta, classifies auth errors, and aborts cleanly', async () => {
     const auditFile = path.join(tempDir, 'agy-cli-audit.json');
     const pidFile = path.join(tempDir, 'agy-cli-abort.pid');

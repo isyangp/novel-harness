@@ -828,9 +828,9 @@ describe('L2 v3.1 独立集成验收：真 HTTP/SSE 请求捕获（追问 / 语�
                   ],
             wovenReaderNoteIds: [],
             cliffhangerHook: `第${chNum}章悬念。`,
-            // Model judges volume transition at Chapter 3!
+            // Model judges volume transition at Chapter 8!
             volumeTransition:
-              chNum === 3 && activeTag === 'MAIN'
+              chNum === 8 && activeTag === 'MAIN'
                 ? {
                     shouldTransition: true,
                     volumeTitle: '旧渡初幕',
@@ -871,7 +871,7 @@ describe('L2 v3.1 独立集成验收：真 HTTP/SSE 请求捕获（追问 / 语�
     const projectId = commitRes.data.project.id as string;
     const mainBranchId = commitRes.data.project.activeBranchId as string;
 
-    // Produce Ch 1, Ch 2, Ch 3 (await cold path deterministically via handle.kernel.ctx.storyCrew)
+    // Produce Ch 1 (await cold path deterministically via handle.kernel.ctx.storyCrew)
     const s1 = await httpStreamChapter(url1, projectId);
     expect(s1.status).toBe(200);
     await server1.kernel.ctx.storyCrew.waitForColdPath(projectId, mainBranchId);
@@ -898,43 +898,45 @@ describe('L2 v3.1 独立集成验收：真 HTTP/SSE 请求捕获（追问 / 语�
       },
     });
 
-    // Write Ch 2 & Ch 3 (Ch 3 triggers volumeTransition!)
+    // Keep chapter 2 as the fork point and finish the first volume at chapter 8.
     const s2 = await httpStreamChapter(url1, projectId);
     const ch2Id = s2.donePayload!.chapter.id;
     await server1.kernel.ctx.storyCrew.waitForColdPath(projectId, mainBranchId);
 
-    const s3 = await httpStreamChapter(url1, projectId);
-    expect(s3.donePayload!.chapter.chapterNumber).toBe(3);
-    await server1.kernel.ctx.storyCrew.waitForColdPath(projectId, mainBranchId);
+    for (let n = 3; n <= 8; n++) {
+      const chapter = await httpStreamChapter(url1, projectId);
+      expect(chapter.donePayload!.chapter.chapterNumber).toBe(n);
+      await server1.kernel.ctx.storyCrew.waitForColdPath(projectId, mainBranchId);
+    }
 
-    const wsAfterCh3 = await httpJson(url1, 'GET', `/api/projects/${projectId}/workspace`);
-    // Manual-edit precedence survived Ch2 & Ch3 Scribe + Dispatcher!
-    const leadAfterCh3 = wsAfterCh3.data.workspace.codex.find((e: any) => e.title === '沈昭');
-    expect(leadAfterCh3.summary).toBe('ROOT_MANUAL_LOCKED_SUMMARY_沈昭');
-    expect(leadAfterCh3.manuallyEdited).toBe(true);
-    expect(wsAfterCh3.data.workspace.whisperMd).toContain('ROOT_MANUAL_WHISPER_DO_NOT_ERASE');
+    const wsAfterCh8 = await httpJson(url1, 'GET', `/api/projects/${projectId}/workspace`);
+    // Manual-edit precedence survived Ch2–8 Scribe + Dispatcher!
+    const leadAfterCh8 = wsAfterCh8.data.workspace.codex.find((e: any) => e.title === '沈昭');
+    expect(leadAfterCh8.summary).toBe('ROOT_MANUAL_LOCKED_SUMMARY_沈昭');
+    expect(leadAfterCh8.manuallyEdited).toBe(true);
+    expect(wsAfterCh8.data.workspace.whisperMd).toContain('ROOT_MANUAL_WHISPER_DO_NOT_ERASE');
 
-    // Volume transition archived Ch1~2 into recoverable archivedVolumes, archived resolved `沉水古铃`, narrowed window to 1!
-    expect(wsAfterCh3.data.workspace.recentProseWindowChapters).toBe(1);
-    expect(wsAfterCh3.data.workspace.archivedVolumes?.length).toBe(1);
-    expect(wsAfterCh3.data.workspace.archivedVolumes[0].summaries).toHaveLength(2);
-    const archivedBell = wsAfterCh3.data.workspace.codex.find((e: any) => e.title === '沉水古铃');
+    // Volume transition archived Ch1~7 into recoverable archivedVolumes, archived resolved `沉水古铃`, narrowed window to 1!
+    expect(wsAfterCh8.data.workspace.recentProseWindowChapters).toBe(1);
+    expect(wsAfterCh8.data.workspace.archivedVolumes?.length).toBe(1);
+    expect(wsAfterCh8.data.workspace.archivedVolumes[0].summaries).toHaveLength(7);
+    const archivedBell = wsAfterCh8.data.workspace.codex.find((e: any) => e.title === '沉水古铃');
     expect(archivedBell.status).toBe('archived');
 
-    // Mention archived `沉水古铃` in reader note -> verify Tier-2 archive penetration wakeup + 1-chapter narrowed window in Ch 4!
+    // Mention archived `沉水古铃` in reader note -> verify Tier-2 archive penetration wakeup + 1-chapter narrowed window in Ch 9!
     await httpJson(url1, 'POST', `/api/projects/${projectId}/notes`, {
       note: '让沈昭想起沉水古铃的旧事',
     });
-    const s4 = await httpStreamChapter(url1, projectId);
-    expect(s4.donePayload!.chapter.chapterNumber).toBe(4);
+    const s9 = await httpStreamChapter(url1, projectId);
+    expect(s9.donePayload!.chapter.chapterNumber).toBe(9);
     await server1.kernel.ctx.storyCrew.waitForColdPath(projectId, mainBranchId);
 
-    const ch4Capture = mockOpenAi.captured.filter((c) => c.stream).slice(-1)[0]!;
-    expect(ch4Capture.userPrompt).toContain('模型判定卷转换，已收窄为最近 1 章原文');
-    expect(ch4Capture.userPrompt).toContain('<<< 第3章原文开始');
-    expect(ch4Capture.userPrompt).not.toContain('<<< 第2章原文开始');
-    expect(ch4Capture.userPrompt).toContain('[旧档唤回]');
-    expect(ch4Capture.userPrompt).toContain('沉水古铃');
+    const ch9Capture = mockOpenAi.captured.filter((c) => c.stream).slice(-1)[0]!;
+    expect(ch9Capture.userPrompt).toContain('模型判定卷转换，已收窄为最近 1 章原文');
+    expect(ch9Capture.userPrompt).toContain('<<< 第8章原文开始');
+    expect(ch9Capture.userPrompt).not.toContain('<<< 第7章原文开始');
+    expect(ch9Capture.userPrompt).toContain('[旧档唤回]');
+    expect(ch9Capture.userPrompt).toContain('沉水古铃');
 
     // Parallel Universe Fork at Ch 2 -> verify Fork Ch 3 sees ONLY Ch 1 + Ch 2, ZERO MAIN Ch3/Ch4 leakage!
     const forkRes = await httpJson(url1, 'POST', `/api/projects/${projectId}/fork`, {
@@ -1063,7 +1065,7 @@ describe('L2 v3.1 独立集成验收：真 HTTP/SSE 请求捕获（追问 / 语�
     const txt = await exportRes.text();
     expect(txt).toContain('《沉铃记》');
     expect(txt).toContain('创作者：local-capture-model-v1');
-    expect(txt).toContain('共 4 章');
+    expect(txt).toContain('共 9 章');
 
     // Verify Legacy pre-upgrade project lists, exports, and continues streaming cleanly without crash!
     const legacyList = await httpJson(url2, 'GET', '/api/projects');

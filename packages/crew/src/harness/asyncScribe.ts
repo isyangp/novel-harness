@@ -35,6 +35,8 @@ export interface ScribeUpsertItem {
   status?: CodexEntry['status'];
 }
 
+export const MIN_CHAPTERS_FOR_VOLUME_TRANSITION = 8;
+
 export interface ScribeVolumeTransitionSignal {
   shouldTransition: boolean;
   isMajorStageJump?: boolean;
@@ -543,20 +545,21 @@ export class AsyncScribeService extends Service {
 
     const stablePrefixPrompt = `你是 Novel Harness v3.0 后台冷路径的「笔记秘书（Async Scribe）」。
 你的职责是忠实阅读刚刚完稿的整章正文，帮作者维护充实、可靠、可溯源的连载记忆：
-1. \`chapterSummary\`：用 120~260 字平实、无空洞抒情的厚摘要记录本章不可逆事实——关键事件经过、地点、伤势/得失/数字、人物关系或情绪变化、未结悬念与承诺。
+1. \`chapterSummary\`：用 120~260 字平实、无空洞抒情的厚摘要记录本章不可逆事实——关键事件经过、地点、伤势/得失/数字、人物关系或情绪变化、未结悬念与承诺。时间点（如当夜或前夜）、谁下令和谁行动、事件是否已了结（resolved）均以正文明示为准，未完结的伏笔或线索不得记作 resolved。
 2. \`chapterKeyQuotes\`（0~2 条）：从本章正文中**一字不差摘录**最值得记住的关键原话（承诺、揭秘、人物脾气或高情绪句）。系统会自动与正文原文逐字核对，改写或编造的原话会被丢弃！
 3. \`codexUpserts\`（\`02_codex\` 活态词条增量更新）：
+   - 时间点、指令与动作归属及 resolved 状态均以正文明示为准，未完结的伏笔或线索不得标为 resolved。
    - 完全欢迎自由登记新出场的配角/NPC、功法/世界规则、地名势力、情感旧物或线索；
    - 若词条已在「已有词条索引」中存在（包括 \`status=archived\` 的旧词条），请沿用其原 \`id\` 或精确 \`title\` 更新最新状态；标记「人工编辑优先」的词条以作者手写为准；
    - 除了简明 \`summary\`（40~110 字），请补充 \`detail\`（60~180 字充实记忆：人物关系、伤势/持有物、动机承诺、性格细节）以及 0~2 条来自本章正文的原话 \`keyQuotes\`（逐字摘录，不得改写）；
    - 只对极少数核心主角设 \`alwaysActive: true\`，其余一律 \`false\`（按需唤醒）。
 4. \`volumeTransition\`（模型判定换卷）：
    - 取消固定章数切卷！仅当本章**真正完成一个大阶段/核心矛盾收束、准备切换大舞台或开启新一卷**时，才把 \`shouldTransition\` 设为 \`true\` 并说明 \`reason\` 与刚落幕这一卷的 \`volumeTitle\`；
-   - 距上次换卷不足 3 章时默认暂缓，只有真正的大阶段跃迁才设 \`isMajorStageJump: true\` 跳过冷却；
+   - 每卷至少积累 ${MIN_CHAPTERS_FOR_VOLUME_TRANSITION} 章才可换卷，重大阶段跃迁也须满足门槛；
    - \`narrowProseWindow\` 和 \`compactPreviousChapters\` 默认开启。若新卷仍需常规近章窗口或前章摘要仍需保留，分别设为 \`false\`；
    - 常规推进章一律设为 \`false\`！
 5. \`wovenReaderNoteIds\`：若待融入的读者轻纸条意图已在本章自然体现，返回对应 id；否则留空数组。${shouldCrystallizeSoul
-  ? '\n6. `emergentSoulMd`：用 120~260 字归纳本章正文已经写出的叙事口吻、主要人物、眼下矛盾和已出现的世界或力量规则。忠实描述正文，不补写未展示的设定。'
+  ? '\n6. `emergentSoulMd`：用 120~260 字归纳正文已展现的核心人物关系与性格底色、世界规则与氛围基调、核心矛盾与悬念。忠实描述正文，不补写未展示的设定。'
   : ''}
 
 严格输出合法 JSON（不要 Markdown 代码块围栏或额外说明）。`;
@@ -612,7 +615,7 @@ ${chapterContent}
       'location_faction',
       'thread_anchor',
     ]);
-    const validStatuses = new Set<CodexEntry['status']>(['active', 'resolved', 'deceased', 'archived']);
+    const validStatuses = new Set<CodexEntry['status']>(['active', 'resolved', 'deceased']);
 
     const extracted = await invokeStructuredJson<ScribeExtractionPayload>({
       router: this.ctx.modelRouter,
@@ -885,9 +888,12 @@ ${chapterContent}
     // 5. Decide volume transition, the near-prose window, and archival independently.
     const transition = extracted.data.volumeTransition;
     const lastTransition = nextWorkspace.lastVolumeTransitionChapter;
-    const withinCooldown = typeof lastTransition === 'number' && chapterNumber - lastTransition < 3;
+    const lastArchived = nextWorkspace.archivedVolumes?.at(-1);
+    const lastVolumeEnd = lastTransition ?? (lastArchived ? lastArchived.toChapter + 1 : 0);
+    const chaptersSinceLastVolume = chapterNumber - lastVolumeEnd;
     const volumeTransitionTriggered = transition?.shouldTransition === true &&
-      (!withinCooldown || transition.isMajorStageJump === true);
+      nextWorkspace.recentSummaries.length >= MIN_CHAPTERS_FOR_VOLUME_TRANSITION &&
+      chaptersSinceLastVolume >= MIN_CHAPTERS_FOR_VOLUME_TRANSITION;
 
     let foldCount = 0;
     if (volumeTransitionTriggered) {

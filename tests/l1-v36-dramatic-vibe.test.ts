@@ -223,51 +223,61 @@ describe('Legacy prefix and V3.7 dispatcher', () => {
     }
   });
 
-  it('skips flat opening chapters without calling the dispatcher model', async () => {
+  it.each([2, 3, 4, 8])('leaves a quiet chapter %i to the writer and expires only the auto whisper', async (chapterNumber) => {
     const kernel = await openKernel();
     try {
       const invoke = vi.spyOn(kernel.router, 'invoke');
-      const stalled = ['主角核对账册后仍无从判断。', '搭档决定再试一遍。'];
-      const evaluate = (workspace: StoryWorkspaceSnapshot, chapterNumber?: number) =>
-        evaluateDispatchTriggers({ workspace, compactionTriggered: false, chapterNumber });
-      const dispatch = (workspace: StoryWorkspaceSnapshot, chapterNumber?: number) =>
-        kernel.ctx.adaptiveDispatcher.maybeUpdateWhisper({
-          bookTitle: MODEL_HANDOFF.bookTitle, workspace, compactionTriggered: false, chapterNumber,
-        });
+      const workspace = workspaceFor('hot_blooded', Array(chapterNumber).fill('渡口的雾依然很浓。'));
+      expect(evaluateDispatchTriggers({ workspace, compactionTriggered: false, chapterNumber }))
+        .toEqual({ shouldTrigger: false, reasons: [] });
+      const dispatch = () => kernel.ctx.adaptiveDispatcher.maybeUpdateWhisper({
+        bookTitle: MODEL_HANDOFF.bookTitle, workspace, compactionTriggered: false,
+      });
+      expect(await dispatch()).toMatchObject({ triggered: false, reasons: [], telemetrySteps: [], workspace: { whisperMd: '' } });
 
-      for (const [workspace, chapterNumber] of [
-        [workspaceFor('hot_blooded', stalled), 2],
-        [workspaceFor('playful_witty', ['主角搬进了客栈。', ...stalled]), 3],
-        [workspaceFor(undefined, stalled), 2],
-      ] as const) {
-        expect(evaluate(workspace)).toEqual({ shouldTrigger: false, reasons: [] });
-        const result = await dispatch(workspace, chapterNumber);
-        expect(result.triggered).toBe(false);
-        expect(result.telemetrySteps).toEqual([]);
-        expect(result.workspace.whisperMd).toBe('');
-      }
-
-      for (const [workspace, chapterNumber] of [
-        [workspaceFor('literary_restraint', stalled), 2],
-        [workspaceFor('sharp_tension', [stalled[0]!, '本想决定再试，搭档却当场摊牌并夺回船印。']), 2],
-        [workspaceFor('hot_blooded', [stalled[0]!, '渡船上一行人合吃一锅面。']), 2],
-        [workspaceFor('hot_blooded', stalled), 4],
-      ] as const) {
-        expect(evaluate(workspace, chapterNumber).shouldTrigger).toBe(false);
-        expect((await dispatch(workspace, chapterNumber)).triggered).toBe(false);
-      }
+      const manual = '留意守桥人的心事。';
+      const auto = '留意渡口的动静。';
+      workspace.manualEditedFields = ['whisperMd'];
+      workspace.whisperMd = `${manual}\n${auto}`;
+      workspace.autoWhisperMd = auto;
+      const historical = {
+        id: 'older', status: 'completed', source: 'auto', reason: 'pacing_flat',
+        content: '先前的耳语。', completedAt: '2026-01-01T00:00:00Z',
+      } as const;
+      workspace.whisperArchive = [historical];
+      const result = await dispatch();
       expect(invoke).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ triggered: false, reasons: [], telemetrySteps: [] });
+      expect(result.workspace.whisperMd).toBe(manual);
+      expect(result.workspace.autoWhisperMd).toBeUndefined();
+      expect(result.workspace.whisperArchive).toEqual([
+        expect.objectContaining({ content: auto, chapterNumber, reason: 'auto_expired' }), historical,
+      ]);
     } finally {
       await kernel.stop();
     }
   });
 
-  it('counts four flat summaries despite trivial motion and recognizes real movement', () => {
-    const evaluate = (summaries: string[]) => evaluateDispatchTriggers({
-      workspace: workspaceFor('hot_blooded', summaries), compactionTriggered: false,
-    });
-    const flat = ['他离开驿站。', '两人出门核对账册。', '他们改变了报修顺序。', '他们离开柜台，决定再试。'];
-    expect(evaluate(flat).reasons).toEqual(['pacing_flat']);
-    expect(evaluate([...flat.slice(0, 3), '他们缔约，渡船的所有权就此改写。']).shouldTrigger).toBe(false);
+  it.each(['reader_note', 'volume_transition'] as const)('dispatches once for %s', async (reason) => {
+    const kernel = await openKernel();
+    try {
+      const invoke = vi.spyOn(kernel.router, 'invoke');
+      const workspace = workspaceFor();
+      if (reason === 'reader_note') {
+        workspace.pendingReaderNotes.push({ id: 'note', status: 'active', createdAtChapter: 1, note: '想多了解守桥人。' });
+      }
+      const result = await kernel.ctx.adaptiveDispatcher.maybeUpdateWhisper({
+        bookTitle: MODEL_HANDOFF.bookTitle, workspace, compactionTriggered: false,
+        volumeTransitionTriggered: reason === 'volume_transition',
+      });
+      expect(result).toMatchObject({ triggered: true, reasons: [reason] });
+      expect(result.workspace.autoWhisperMd).toBeTruthy();
+      expect(invoke).toHaveBeenCalledTimes(1);
+      const prompt = invoke.mock.calls[0][0].stablePrefixPrompt;
+      expect(prompt).toContain('未来 1~3 章自然柔性融入，不必急于单章强行塞满');
+      expect(prompt).toContain('具体开场、动作与场景细节由主笔决定');
+    } finally {
+      await kernel.stop();
+    }
   });
 });

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MIN_CHAPTERS_FOR_VOLUME_TRANSITION } from '@novel-harness/crew';
 import type { ModelInvocationRequest } from '@novel-harness/kernel';
 import type { CodexEntry, StoryWorkspaceSnapshot } from '@novel-harness/contracts';
 import { createNovelHarnessServer } from '../apps/server/src/index.js';
@@ -119,8 +120,51 @@ describe('V3.7 prose-first opening', () => {
       expect(ch2.worldSnapshot.workspace?.soulMd).toBe(emergentSoul);
       const scribeCalls = invoke.mock.calls.map(([req]) => req).filter((req) => req.role === 'async_scribe');
       expect(scribeCalls[0].dynamicUserPrompt).toContain(ch1Body);
-      expect(scribeCalls[0].stablePrefixPrompt).toContain('emergentSoulMd');
+      const prompt = scribeCalls[0].stablePrefixPrompt;
+      const soulInstruction = prompt.split('emergentSoulMd')[1]?.split('\n')[0];
+      expect(soulInstruction).toMatch(/人物关系.*性格底色.*世界规则.*氛围基调.*核心矛盾.*悬念/);
+      expect(soulInstruction).not.toMatch(/叙事口吻|句式|短句|口癖|器物偏好/);
       expect(scribeCalls[1].stablePrefixPrompt).not.toContain('emergentSoulMd');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('keeps ordinary chapter extraction grounded in prose and discards model-issued archive status', async () => {
+    const { server, storyCrew, invoke } = await openHarness(false);
+    try {
+      const { project } = await commitOverApi(server);
+      const { worldSnapshot } = await storyCrew.produceNextChapterStream(project.id, { awaitColdPath: true });
+      const chapterContent = '前夜，何英请船夫找回钥匙。船夫当夜交还钥匙，钟的来历仍无人知道。';
+      invoke.mockResolvedValueOnce({ text: JSON.stringify({
+        chapterSummary: chapterContent,
+        codexUpserts: [
+          { category: 'thread_anchor', title: '寻回钥匙', summary: '船夫交还了钥匙。', status: 'resolved' },
+          { category: 'thread_anchor', title: '钟的来历', summary: '来历仍无人知道。', status: 'archived' },
+        ],
+        volumeTransition: { shouldTransition: false },
+      }) });
+      const result = await server.kernel.ctx.asyncScribe.extractChapterMemory({
+        workspace: worldSnapshot.workspace!, chapterNumber: 2, chapterTitle: '沿河', chapterContent,
+      });
+      const request = invoke.mock.lastCall![0];
+      expect(request.pluginId).toBe('harness.async-scribe.extract');
+      expect(request.dynamicUserPrompt).toContain(chapterContent);
+      expect(request.dynamicUserPrompt).toContain('"status": "active | resolved | deceased"');
+      const timelineInstruction = request.stablePrefixPrompt.split('chapterSummary')[1].split('chapterKeyQuotes')[0];
+      const codexDiscipline = request.stablePrefixPrompt.split('codexUpserts')[1].split('\n')[1];
+      expect(timelineInstruction).toMatch(/当夜.*前夜.*谁下令.*谁行动/);
+      expect(codexDiscipline).toContain('指令与动作归属');
+      for (const instruction of [timelineInstruction, codexDiscipline]) {
+        expect(instruction).toMatch(/时间点.*resolved.*正文明示.*未完结.*不得.*resolved/);
+        expect(instruction).not.toMatch(/archived|归档/);
+      }
+      expect(result.volumeTransitionTriggered).toBe(false);
+      expect(result.workspace.recentSummaries.at(-1)?.summary).toBe(chapterContent);
+      expect(result.workspace.codex).toEqual(expect.arrayContaining([
+        expect.objectContaining({ title: '寻回钥匙', status: 'resolved' }),
+        expect.objectContaining({ title: '钟的来历', status: 'active' }),
+      ]));
     } finally {
       await server.close();
     }
@@ -443,6 +487,70 @@ describe('V3.7 adaptive long context', () => {
     }
   });
 
+  it('ignores a model-requested volume change at chapter three and keeps all three chapters in the next prompt', async () => {
+    const { server, storyCrew, invoke } = await openHarness(false);
+    try {
+      const respond = invoke.getMockImplementation()!;
+      invoke.mockImplementation(async (request) => {
+        const response = await respond(request);
+        if (request.pluginId === 'harness.async-scribe.extract' && request.dynamicUserPrompt.includes('完稿的第 3 章')) {
+          return { text: JSON.stringify({
+            ...JSON.parse(response.text),
+            volumeTransition: { shouldTransition: true, isMajorStageJump: true },
+          }) };
+        }
+        return response;
+      });
+      const { project } = await storyCrew.commitEmpathyIntake({ queryFallback: seed });
+      const writeChapter = () => storyCrew.produceNextChapterStream(project.id, { awaitColdPath: true });
+      await writeChapter();
+      await writeChapter();
+      const third = await writeChapter();
+      expect(third.scribeState?.status).toBe('completed');
+      expect(third.volumeTransitionTriggered).toBe(false);
+      expect(third.compactionTriggered).toBe(false);
+      const workspace = third.worldSnapshot.workspace!;
+      expect(workspace.pendingCompaction).toBeUndefined();
+      expect(workspace.archivedVolumes ?? []).toEqual([]);
+      expect(workspace.lastVolumeTransitionChapter).toBeUndefined();
+      expect(workspace.recentProseWindowChapters).toBeUndefined();
+      expect(workspace.recentSummaries.map(s => s.chapterNumber)).toEqual([1, 2, 3]);
+      await writeChapter();
+      const writer = invoke.mock.calls.filter(([req]) => req.role === 'prose_renderer').at(-1)![0];
+      for (const number of [1, 2, 3]) {
+        expect(writer.dynamicUserPrompt).toContain(`<<< 第${number}章原文开始`);
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('requires eight new chapters after a transition that kept the previous summaries', async () => {
+    const { server, storyCrew, invoke } = await openHarness(false);
+    try {
+      const respond = invoke.getMockImplementation()!;
+      invoke.mockImplementation(async (request) => {
+        const response = await respond(request);
+        if (request.pluginId !== 'harness.async-scribe.extract') return response;
+        return { text: JSON.stringify({
+          ...JSON.parse(response.text),
+          volumeTransition: { shouldTransition: true, isMajorStageJump: true, compactPreviousChapters: false },
+        }) };
+      });
+      const { project } = await storyCrew.commitEmpathyIntake({ queryFallback: seed });
+      for (let n = 1; n <= 16; n++) {
+        const chapter = await storyCrew.produceNextChapterStream(project.id, { awaitColdPath: true });
+        const workspace = chapter.worldSnapshot.workspace!;
+        expect(chapter.volumeTransitionTriggered).toBe(n === 8 || n === 16);
+        expect(chapter.compactionTriggered).toBe(false);
+        expect(workspace.recentSummaries).toHaveLength(n);
+        if (n >= 8) expect(workspace.lastVolumeTransitionChapter).toBe(n === 16 ? 16 : 8);
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
   it('keeps archived chapters eligible for full prose when Scribe compacts without narrowing', async () => {
     const { server, storyCrew, invoke } = await openHarness(false);
     try {
@@ -452,7 +560,7 @@ describe('V3.7 adaptive long context', () => {
           return { text: JSON.stringify({ milestone: '何英守住旧桥，保留了沿河调查倒走旧钟的机会，也让船夫平安过了河。' }) };
         }
         const response = await respond(request);
-        if (request.pluginId === 'harness.async-scribe.extract' && request.dynamicUserPrompt.includes('完稿的第 3 章')) {
+        if (request.pluginId === 'harness.async-scribe.extract' && request.dynamicUserPrompt.includes('完稿的第 8 章')) {
           const payload = JSON.parse(response.text);
           payload.volumeTransition = { shouldTransition: true, compactPreviousChapters: true, narrowProseWindow: false };
           return { text: JSON.stringify(payload) };
@@ -461,15 +569,16 @@ describe('V3.7 adaptive long context', () => {
       });
       const { project } = await storyCrew.commitEmpathyIntake({ queryFallback: seed });
       const writeChapter = () => storyCrew.produceNextChapterStream(project.id, { awaitColdPath: true });
-      await writeChapter();
-      await writeChapter();
+      for (let n = 1; n < MIN_CHAPTERS_FOR_VOLUME_TRANSITION; n++) {
+        await writeChapter();
+      }
       const transition = await writeChapter();
       expect(transition.compactionTriggered).toBe(true);
-      expect(transition.worldSnapshot.workspace?.archivedVolumes?.[0]).toMatchObject({ fromChapter: 1, toChapter: 2 });
+      expect(transition.worldSnapshot.workspace?.archivedVolumes?.[0]).toMatchObject({ fromChapter: 1, toChapter: 7 });
       expect(transition.worldSnapshot.workspace?.recentProseWindowChapters).toBeUndefined();
       await writeChapter();
       const writer = invoke.mock.calls.filter(([req]) => req.role === 'prose_renderer').at(-1)![0];
-      for (const number of [1, 2, 3]) {
+      for (let number = 1; number <= 8; number++) {
         expect(writer.dynamicUserPrompt).toContain(`<<< 第${number}章原文开始`);
       }
     } finally {

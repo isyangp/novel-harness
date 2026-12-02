@@ -22,7 +22,7 @@
 在非登录子 Shell 中，系统默认 `PATH` **不包含**仓库内置 Node 与 `~/.local/bin`，执行命令前先注入 PATH：
 
 ```bash
-export REPO="/Users/yp/Desktop/tools/Novel Harness"
+export REPO="/path/to/novel-harness"
 export PATH="${REPO}/.runtime/node/bin:${HOME}/.local/bin:${PATH}"
 cd "${REPO}"
 ```
@@ -30,7 +30,7 @@ cd "${REPO}"
 | 运行时 | 本机路径（自动探测，无需手填） | 协议形态 | 常用模型名 / 备注 |
 | --- | --- | --- | --- |
 | **Node / npm** | `${REPO}/.runtime/node/bin/node` | 内置 Node 24 | 必须放 `PATH` 最前，否则 `npm`/`node` 会报 `command not found` |
-| **Google Antigravity** (`antigravity_local`) | `/Users/yp/.local/bin/agy` (`v1.5.21`) | `agy --input-format stream-json --output-format stream-json --disable-slash-commands --sandbox --settings '{"toolPermission":"strict","agentMode":""}'` | 无感复用钥匙串订阅；`agy models` 查实时清单。主力：`gemini-4-neon`（可配 `reasoningEffort`：`low`/`medium`/`high`/`xhigh`）、高速：`gemini-4-carbon` / `gemini-4-hydrogen`、Claude：`claude-opus-5-5` / `claude-sonnet-5-5`。<br>**避坑**：严禁填 `pro`/`flash`（`agy` 不识别）；带 `-high`/`-low` 后缀的模型名（如 `gemini-4-neon-high`）会自动省略 `--effort` 防止冲突。 |
+| **Google Antigravity** (`antigravity_local`) | `~/.local/bin/agy` (`v1.5.21`) | `agy --input-format stream-json --output-format stream-json --disable-slash-commands --sandbox --settings '{"toolPermission":"strict","agentMode":""}'` | 无感复用钥匙串订阅；`agy models` 查实时清单。主力：`gemini-4-neon`（可配 `reasoningEffort`：`low`/`medium`/`high`/`xhigh`）、高速：`gemini-4-carbon` / `gemini-4-hydrogen`、Claude：`claude-opus-5-5` / `claude-sonnet-5-5`。<br>**避坑**：严禁填 `pro`/`flash`（`agy` 不识别）；带 `-high`/`-low` 后缀的模型名（如 `gemini-4-neon-high`）会自动省略 `--effort` 防止冲突。 |
 | **OpenAI Codex** (`codex_cli`) | `/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex` | 默认 `app_server`（`codex app-server --stdio`，逐字真流式）；可选 `cli`（`codex exec --json`） | 复用 `~/.codex/auth.json`；`defaultModel: "codex-default"` 自动回传真实模型（如 `gpt-6.2-sol`）与 `cachedInputTokens`。 |
 | **DeepSeek Harness** (`dsh_sdk`) | 查 `binaryPath` / `DSH_BIN` / `PATH` | `@deepseek-ai/dsh-sdk-client` stdio JSON-RPC | 本机未装全局 `dsh` 时毫秒级快失败（不再盲目 `npx -y` 卡死）。 |
 
@@ -43,8 +43,8 @@ cd "${REPO}"
 每次改完代码必跑：
 
 ```bash
-export PATH="/Users/yp/Desktop/tools/Novel Harness/.runtime/node/bin:$PATH"
-cd "/Users/yp/Desktop/tools/Novel Harness"
+export PATH="/path/to/novel-harness/.runtime/node/bin:$PATH"
+cd "/path/to/novel-harness"
 
 npm run build
 npm --workspace apps/web exec tsc -- --noEmit
@@ -153,8 +153,8 @@ NOVEL_HARNESS_REFERENCE_ONLINE=0 npm test
 将 `TARGET_PROVIDER` 设为 `antigravity_local` 或 `codex_cli` 即可直接执行（需先完成 `npm run build`）：
 
 ```bash
-export PATH="/Users/yp/Desktop/tools/Novel Harness/.runtime/node/bin:$PATH"
-cd "/Users/yp/Desktop/tools/Novel Harness"
+export PATH="/path/to/novel-harness/.runtime/node/bin:$PATH"
+cd "/path/to/novel-harness"
 
 TARGET_PROVIDER=antigravity_local TARGET_MODEL=gemini-4-neon TEST_PORT=3525 \
 node --input-type=module -e '
@@ -316,8 +316,8 @@ try {
 
 1. 先按隔离方式后台启动服务端（严禁打开宿主浏览器）：
    ```bash
-   export PATH="/Users/yp/Desktop/tools/Novel Harness/.runtime/node/bin:$PATH"
-   cd "/Users/yp/Desktop/tools/Novel Harness"
+   export PATH="/path/to/novel-harness/.runtime/node/bin:$PATH"
+   cd "/path/to/novel-harness"
    PORT=3525 NOVEL_HARNESS_DB=:memory: NOVEL_HARNESS_NO_OPEN=1 node apps/server/dist/index.js
    ```
 2. 委派内置 `browser` subagent 访问 `http://127.0.0.1:3525`，按具体验收清单操作（例如：打开侧边栏 → 点「模型接入」→ 验证 Antigravity / Codex 状态徽章为「已就绪」→ 点「测连」→ 验证高级模式「Profile 与路由」混搭保存与刷新持久化 → 截图留证）。
@@ -349,7 +349,7 @@ try {
 
 | 现象 | 原因 | 正确处理方式 |
 | --- | --- | --- |
-| `node` / `npm` 报 `command not found` | 子 Shell 未加载仓库 `.runtime/node/bin` | 命令开头加 `export PATH="/Users/yp/Desktop/tools/Novel Harness/.runtime/node/bin:$PATH"` |
+| `node` / `npm` 报 `command not found` | 子 Shell 未加载仓库 `.runtime/node/bin` | 命令开头加 `export PATH="/path/to/novel-harness/.runtime/node/bin:$PATH"` |
 | SSE `done` 返回后 `recentSummaries` 为空 | `/chapters/stream` 默认 `awaitColdPath: false`，`AsyncScribe` 在 `done` 后异步执行（15–60s） | 轮询 `GET /api/projects/:id?mode=root` 直到 `chapters[i].scribeState.status === "completed"` |
 | `commit` 返回的 `detail.activeSnapshot.workspace` 为 `undefined` | Reader Mode 物理剥离设计 | 改调 `GET /api/projects/:id/workspace` 或 `GET /api/projects/:id?mode=root` |
 | 测试第 1 章结束后服务端迟迟不退出或又起一轮模型调用 | 默认开启了 `lookAheadEnabled: true` 后台预拍第 2 章 | 测试初始化配置时显式设 `"lookAheadEnabled": false` |

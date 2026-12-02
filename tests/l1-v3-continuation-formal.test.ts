@@ -651,24 +651,28 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
       // Manual whisper was NOT erased by AdaptiveDispatcher on normal chapter!
       expect(wsAfter1.whisperMd).toBe('【作者手写耳语】下一章保持冷雨压城的压抑感，不要提前揭底牌。');
 
-      // Ch 2: prose mentions alias `周铁匠` -> Scribe deterministically reactivates `铁匠老周`!
+      for (let n = 2; n <= 7; n++) {
+        await kernel.ctx.storyCrew.produceNextChapter(projectId, branchId);
+      }
+      // Ch 8: prose mentions alias `周铁匠` -> Scribe deterministically reactivates `铁匠老周`!
       // Also trigger volume transition -> manually edited `resolved` entry `青铜护身符` MUST NOT be auto-archived!
       mentionArchivedNpcInProse = true;
       triggerVolumeTransitionNext = true;
-      await kernel.ctx.storyCrew.produceNextChapter(projectId, branchId);
-      const wsAfter2 = (await kernel.ctx.storyCrew.getBranchWorkspace(projectId, branchId)).workspace;
-      const smithAfter2 = wsAfter2.codex.find((c) => c.id === 'cdx_old_smith')!;
-      expect(smithAfter2.status).toBe('active');
-      expect(smithAfter2.lastMentionedChapter).toBe(2);
-      const amuletAfter2 = wsAfter2.codex.find((c) => c.id === 'cdx_manual_amulet')!;
-      expect(amuletAfter2.status).toBe('resolved'); // NOT auto-archived!
-      expect(amuletAfter2.summary).toContain('【作者手写】');
+      const boundary = await kernel.ctx.storyCrew.produceNextChapter(projectId, branchId);
+      expect(boundary.compactionTriggered).toBe(true);
+      const wsAfter8 = (await kernel.ctx.storyCrew.getBranchWorkspace(projectId, branchId)).workspace;
+      const smithAfter8 = wsAfter8.codex.find((c) => c.id === 'cdx_old_smith')!;
+      expect(smithAfter8.status).toBe('active');
+      expect(smithAfter8.lastMentionedChapter).toBe(8);
+      const amuletAfter8 = wsAfter8.codex.find((c) => c.id === 'cdx_manual_amulet')!;
+      expect(amuletAfter8.status).toBe('resolved'); // NOT auto-archived!
+      expect(amuletAfter8.summary).toContain('【作者手写】');
       // Manual whisper preserved even after volume transition dispatch!
-      expect(wsAfter2.whisperMd).toContain('【作者手写耳语】');
+      expect(wsAfter8.whisperMd).toContain('【作者手写耳语】');
 
       // Now re-archive `铁匠老周` directly and verify Tier-2 penetrates `archived` on demand via alias in prose/whisper!
       const smithArchivedAgain = {
-        ...smithAfter2,
+        ...smithAfter8,
         status: 'archived' as const,
         manuallyEdited: false,
       };
@@ -676,19 +680,19 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
         projectId,
         branchId,
         patch: {
-          codex: wsAfter2.codex.map((c) => (c.id === 'cdx_old_smith' ? smithArchivedAgain : c)),
+          codex: wsAfter8.codex.map((c) => (c.id === 'cdx_old_smith' ? smithArchivedAgain : c)),
           whisperMd: '这一章可以顺手提到周铁匠那块旧陨铁。',
         },
       });
       mentionArchivedNpcInProse = false;
       triggerVolumeTransitionNext = false;
-      const ch3 = await kernel.ctx.storyCrew.produceNextChapter(projectId, branchId);
-      expect(ch3.codexActivatedIds).toContain('cdx_old_smith');
-      const promptCh3 = writerCalls[2].dynamicUserPrompt;
-      expect(promptCh3).toContain('铁匠老周');
-      expect(promptCh3).toContain('[旧档唤回]');
-      expect(promptCh3).toContain('左手缺了小指');
-      expect(promptCh3).toContain('[第1章]「“刀断了能重锻，人脊梁弯了就扶不直了。”」');
+      const ch9 = await kernel.ctx.storyCrew.produceNextChapter(projectId, branchId);
+      expect(ch9.codexActivatedIds).toContain('cdx_old_smith');
+      const promptCh9 = writerCalls[8].dynamicUserPrompt;
+      expect(promptCh9).toContain('铁匠老周');
+      expect(promptCh9).toContain('[旧档唤回]');
+      expect(promptCh9).toContain('左手缺了小指');
+      expect(promptCh9).toContain('[第1章]「“刀断了能重锻，人脊梁弯了就扶不直了。”」');
     } finally {
       await kernel.stop();
     }
@@ -970,12 +974,12 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
       }
       if (req.pluginId === 'harness.direct-stream-writer') {
         const body = `陈墨按剑立于山门前，${proseLine}` + '风雪漫山，长阶湿滑，山城各派暗流涌动。'.repeat(16);
-        return { text: `# 第1章 山门雪夜\n\n${body}` };
+        return { text: `# 山门雪夜\n\n${body}` };
       }
       if (req.pluginId === 'harness.async-scribe.extract') {
         return {
           text: JSON.stringify({
-            chapterSummary: '第1章厚摘要：陈墨在山门雪夜立下明日午时登门讨债之誓，新出场长老陆玄河暗中观察。',
+            chapterSummary: '陈墨在山门雪夜立下明日午时登门讨债之誓，新出场长老陆玄河暗中观察。',
             chapterKeyQuotes: [{ quote: proseLine }],
             codexUpserts: [
               {
@@ -989,7 +993,7 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
             ],
             wovenReaderNoteIds: [],
             cliffhangerHook: '午时将近。',
-            volumeTransition: { shouldTransition: true, reason: '序卷收束', volumeTitle: '序卷' },
+            volumeTransition: { shouldTransition: req.dynamicUserPrompt.includes('完稿的第 8 章'), compactPreviousChapters: false, reason: '序卷收束', volumeTitle: '序卷' },
           }),
         };
       }
@@ -1008,15 +1012,18 @@ describe('v3 续写正式流程全链路回归（厚摘要与原话核对 / 模�
       const projectId = committed.project.id;
       const branchId = committed.project.activeBranchId;
 
-      const ch1 = await kernel.ctx.storyCrew.produceNextChapter(projectId, branchId);
+      for (let n = 1; n < 8; n++) {
+        await kernel.ctx.storyCrew.produceNextChapter(projectId, branchId);
+      }
+      const ch8 = await kernel.ctx.storyCrew.produceNextChapter(projectId, branchId);
       const ws = (await kernel.ctx.storyCrew.getBranchWorkspace(projectId, branchId)).workspace;
 
       // Despite Dispatcher throwing, Stage 1 Scribe extraction was persisted atomically!
-      expect(ch1.volumeTransitionTriggered).toBe(true);
+      expect(ch8.volumeTransitionTriggered).toBe(true);
       expect(ws.recentProseWindowChapters).toBe(1);
-      expect(ws.recentSummaries).toHaveLength(1);
-      expect(ws.recentSummaries[0].summary).toContain('陆玄河');
-      expect(ws.recentSummaries[0].keyQuotes?.[0]?.quote).toBe(proseLine);
+      expect(ws.recentSummaries).toHaveLength(8);
+      expect(ws.recentSummaries[7].summary).toContain('陆玄河');
+      expect(ws.recentSummaries[7].keyQuotes?.[0]?.quote).toBe(proseLine);
       expect(ws.codex.find((c) => c.title === '陆玄河')?.detail).toContain('外院执法堂');
     } finally {
       await kernel.stop();

@@ -474,7 +474,8 @@ export interface WhisperArchiveEntry {
   status: 'completed';
   completedAt: string;
   source?: 'manual' | 'auto';
-  reason?: 'manual_complete' | 'auto_expired' | 'auto_replaced';
+  /** pacing_flat is retained only for historical snapshots. */
+  reason?: 'manual_complete' | 'auto_expired' | 'auto_replaced' | 'pacing_flat';
 }
 
 export interface WorkspaceCorrectionRecord {

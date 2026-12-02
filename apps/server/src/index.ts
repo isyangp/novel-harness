@@ -55,13 +55,66 @@ const MIME_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
-function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1';
+}
+
+function isAllowedLoopbackOrigin(
+  origin: string,
+  port: number,
+  serverHost: string,
+  extraAllowed: Set<string>,
+): boolean {
+  if (extraAllowed.has(origin)) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const originPort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+  if (originPort !== port) return false;
+  return isLoopbackHostname(parsed.hostname) || parsed.hostname.toLowerCase() === serverHost.toLowerCase();
+}
+
+function isAllowedRequestHost(hostHeader: string | undefined, serverHost: string): boolean {
+  if (!hostHeader) return true;
+  const trimmed = hostHeader.trim();
+  if (!trimmed) return true;
+  let hostname: string;
+  try {
+    hostname = new URL(`http://${trimmed}`).hostname;
+  } catch {
+    return false;
+  }
+  return isLoopbackHostname(hostname) || hostname.toLowerCase() === serverHost.toLowerCase();
+}
+
+function buildCorsHeaders(allowedOrigin?: string): Record<string, string> {
+  if (!allowedOrigin) return {};
+  return {
+    'Access-Control-Allow-Origin': allowedOrigin,
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    Vary: 'Origin',
+  };
+}
+
+const responseAllowedOrigin = new WeakMap<http.ServerResponse, string>();
+
+function sendJson(
+  res: http.ServerResponse,
+  status: number,
+  payload: unknown,
+  allowedOrigin?: string,
+): void {
+  const origin = allowedOrigin ?? responseAllowedOrigin.get(res);
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    ...buildCorsHeaders(origin),
   });
   res.end(body);
 }
@@ -103,7 +156,8 @@ export interface NovelHarnessServerHandle {
     method: string,
     urlPath: string,
     body?: unknown,
-  ) => Promise<{ status: number; data: T }>;
+    headers?: Record<string, string>,
+  ) => Promise<{ status: number; data: T; headers: Record<string, string> }>;
   close: () => Promise<void>;
 }
 
@@ -119,6 +173,13 @@ export async function createNovelHarnessServer(options?: {
   const dbPath = rawDbPath === ':memory:' ? ':memory:' : path.resolve(rawDbPath);
   const shouldListen = options?.listen ?? true;
   const buildFingerprint = computeBuildFingerprint(ROOT_DIR);
+  const extraAllowedOrigins = new Set(
+    (process.env.NOVEL_HARNESS_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  let actualPort = port;
 
   const kernel = new NovelHarnessKernel({ dbPath });
   await kernel.ctx.plugin(storyCrewBundlePlugin);
@@ -160,15 +221,39 @@ export async function createNovelHarnessServer(options?: {
 
   const requestHandler = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const method = req.method || 'GET';
-    const url = new URL(req.url || '/', `http://${host}:${port}`);
+    const url = new URL(req.url || '/', `http://${host}:${actualPort}`);
     const pathname = url.pathname;
 
+    // Enforce loopback same-origin & Host boundary for all API routes (prevent cross-site RCE / data exfil)
+    const hostHeader = typeof req.headers?.host === 'string' ? req.headers.host : undefined;
+    const rawOrigin = typeof req.headers?.origin === 'string' ? req.headers.origin.trim() : '';
+    const secFetchSite =
+      typeof req.headers?.['sec-fetch-site'] === 'string'
+        ? req.headers['sec-fetch-site'].trim().toLowerCase()
+        : '';
+    const isApiRoute = pathname.startsWith('/api/') || pathname === '/api';
+
+    if (!isAllowedRequestHost(hostHeader, host)) {
+      sendJson(res, 403, { error: 'Forbidden host header' });
+      return;
+    }
+
+    let allowedOrigin: string | undefined;
+    if (rawOrigin) {
+      if (isAllowedLoopbackOrigin(rawOrigin, actualPort, host, extraAllowedOrigins)) {
+        allowedOrigin = rawOrigin;
+        responseAllowedOrigin.set(res, allowedOrigin);
+      } else if (isApiRoute || method === 'OPTIONS') {
+        sendJson(res, 403, { error: 'Forbidden cross-origin API request' });
+        return;
+      }
+    } else if (isApiRoute && secFetchSite === 'cross-site') {
+      sendJson(res, 403, { error: 'Forbidden cross-site API request' });
+      return;
+    }
+
     if (method === 'OPTIONS') {
-      res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-      });
+      res.writeHead(204, buildCorsHeaders(allowedOrigin));
       res.end();
       return;
     }
@@ -499,7 +584,7 @@ export async function createNovelHarnessServer(options?: {
           res.writeHead(200, {
             'Content-Type': 'text/plain; charset=utf-8',
             'Content-Disposition': `attachment; filename="story.txt"; filename*=UTF-8''${encodeURIComponent(exported.filename)}`,
-            'Access-Control-Allow-Origin': '*',
+            ...buildCorsHeaders(allowedOrigin),
           });
           res.end(exported.content);
           return;
@@ -532,7 +617,7 @@ export async function createNovelHarnessServer(options?: {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache, no-transform',
             Connection: 'keep-alive',
-            'Access-Control-Allow-Origin': '*',
+            ...buildCorsHeaders(allowedOrigin),
           });
 
           const emitSse = (event: string, data: unknown) => {
@@ -840,7 +925,6 @@ export async function createNovelHarnessServer(options?: {
     void requestHandler(req, res);
   });
 
-  let actualPort = port;
   if (shouldListen) {
     await new Promise<void>((resolve, reject) => {
       const onError = (err: Error) => {
@@ -863,23 +947,36 @@ export async function createNovelHarnessServer(options?: {
     method: string,
     urlPath: string,
     body?: unknown,
-  ): Promise<{ status: number; data: T }> => {
+    headers?: Record<string, string>,
+  ): Promise<{ status: number; data: T; headers: Record<string, string> }> => {
     const { Readable } = await import('node:stream');
     const rawBody = body === undefined ? '' : JSON.stringify(body);
     const fakeReq = Readable.from(rawBody ? [Buffer.from(rawBody)] : []) as unknown as http.IncomingMessage;
     fakeReq.method = method;
     fakeReq.url = urlPath;
-    fakeReq.headers = { 'content-type': 'application/json' };
+    const normalizedHeaders: Record<string, string> = { 'content-type': 'application/json' };
+    if (headers) {
+      for (const [k, v] of Object.entries(headers)) {
+        normalizedHeaders[k.toLowerCase()] = v;
+      }
+    }
+    fakeReq.headers = normalizedHeaders;
 
     let statusCode = 200;
+    const resHeaders: Record<string, string> = {};
     let payloadText = '';
     let ended = false;
     const fakeRes = {
       get writableEnded() {
         return ended;
       },
-      writeHead(code: number) {
+      writeHead(code: number, hdrs?: Record<string, string | number | string[]>) {
         statusCode = code;
+        if (hdrs) {
+          for (const [k, v] of Object.entries(hdrs)) {
+            resHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
+          }
+        }
         return fakeRes;
       },
       write(chunk?: string | Buffer) {
@@ -899,7 +996,7 @@ export async function createNovelHarnessServer(options?: {
     } catch {
       data = payloadText as unknown as T;
     }
-    return { status: statusCode, data };
+    return { status: statusCode, data, headers: resHeaders };
   };
 
   return {

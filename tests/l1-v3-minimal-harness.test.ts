@@ -200,7 +200,7 @@ describe('L1 v3.0 极简毛坯房专项验收测试（Codex 按需唤醒 / 自�
     expect(chen.summary).toContain('蚀骨莲');
   });
 
-  it('3 & 4 & 5. 取消第 6 章硬切，由模型在第 7 章判定换卷触发可恢复归档并收窄第 8 章为单章原文 + 第 8 章平行分叉零污染 + 默认 0 次角色心声 + 读者视图物理隔离', async () => {
+  it('3 & 4 & 5. 取消第 6 章硬切，由模型在第 8 章判定换卷触发可恢复归档并收窄第 9 章为单章原文 + 第 8 章平行分叉零污染 + 默认 0 次角色心声 + 读者视图物理隔离', async () => {
     const kernel = new NovelHarnessKernel({ dbPath: ':memory:' });
     await kernel.ctx.plugin(storyCrewBundlePlugin);
     await kernel.start();
@@ -291,12 +291,12 @@ describe('L1 v3.0 极简毛坯房专项验收测试（Codex 按需唤醒 / 自�
             ],
             wovenReaderNoteIds: [],
             cliffhangerHook: `第${chNum}章末尾新的强敌逼近。`,
-            // Model-driven volume transition at Chapter 7 (NOT hardcoded at Chapter 6!)
+            // Model-driven volume transition at Chapter 8 (NOT hardcoded at Chapter 6!)
             volumeTransition:
-              chNum === 7
+              chNum === 8
                 ? {
                     shouldTransition: true,
-                    reason: '边城七夜风波彻底收束，林砚与昭离启程北上进入新舞台。',
+                    reason: '边城八夜风波彻底收束，林砚与昭离启程北上进入新舞台。',
                     volumeTitle: '边城风起',
                   }
                 : { shouldTransition: false },
@@ -342,9 +342,9 @@ describe('L1 v3.0 极简毛坯房专项验收测试（Codex 按需唤醒 / 自�
     const projectId = committed.project.id;
     const mainBranchId = committed.project.activeBranchId;
 
-    // 2. Produce 8 consecutive chapters via v3 `webnovel-flow`
+    // 2. Produce 9 consecutive chapters via v3 `webnovel-flow`
     const chapters = [];
-    for (let i = 1; i <= 8; i++) {
+    for (let i = 1; i <= 9; i++) {
       const ch = await kernel.ctx.storyCrew.produceNextChapter(projectId, mainBranchId);
       chapters.push(ch);
     }
@@ -354,37 +354,37 @@ describe('L1 v3.0 极简毛坯房专项验收测试（Codex 按需唤醒 / 自�
     expect(chapters[5].compactionTriggered).toBe(false);
     expect(chapters[5].worldSnapshot.workspace?.recentSummaries).toHaveLength(6);
 
-    // Verify Chapter 7 model-judged volume transition triggered recoverable archival + 1-chapter narrowing!
-    expect(chapters[6].compactionTriggered).toBe(true);
-    expect(chapters[6].volumeTransitionTriggered).toBe(true);
-    expect(chapters[6].worldSnapshot.workspace?.volumeMilestonesMd).toContain('【第1~6章卷志 · 边城风起】');
-    expect(chapters[6].worldSnapshot.workspace?.recentSummaries).toHaveLength(1); // Ch 7 remains
-    expect(chapters[6].worldSnapshot.workspace?.archivedVolumes).toHaveLength(1);
-    expect(chapters[6].worldSnapshot.workspace?.archivedVolumes?.[0].summaries).toHaveLength(6);
-    expect(chapters[6].worldSnapshot.workspace?.recentProseWindowChapters).toBe(1);
+    // Verify Chapter 8 model-judged volume transition triggered recoverable archival + 1-chapter narrowing!
+    expect(chapters[7].compactionTriggered).toBe(true);
+    expect(chapters[7].volumeTransitionTriggered).toBe(true);
+    expect(chapters[7].worldSnapshot.workspace?.volumeMilestonesMd).toContain('【第1~7章卷志 · 边城风起】');
+    expect(chapters[7].worldSnapshot.workspace?.recentSummaries).toHaveLength(1); // Ch 8 remains
+    expect(chapters[7].worldSnapshot.workspace?.archivedVolumes).toHaveLength(1);
+    expect(chapters[7].worldSnapshot.workspace?.archivedVolumes?.[0].summaries).toHaveLength(7);
+    expect(chapters[7].worldSnapshot.workspace?.recentProseWindowChapters).toBe(1);
     // Resolved entries from Ch1-Ch2 got archived cleanly during volume transition
     expect(
-      chapters[6].worldSnapshot.workspace?.codex.find((e) => e.title === '配角_1号')?.status,
+      chapters[7].worldSnapshot.workspace?.codex.find((e) => e.title === '配角_1号')?.status,
     ).toBe('archived');
 
-    // Verify Chapter 8 prompt narrowed to ONLY Chapter 7 (1 chapter), then restores the adaptive window.
-    const promptCh8 = writerPromptsByChapter.get(8) ?? '';
-    expect(promptCh8).toContain('<<< 第7章原文开始');
-    expect(promptCh8).not.toContain('<<< 第6章原文开始');
-    expect(chapters[7].recentProseWindowChapters).toBe(1);
+    // Verify Chapter 9 prompt narrowed to ONLY Chapter 8 (1 chapter), then restores the adaptive window.
+    const promptCh9 = writerPromptsByChapter.get(9) ?? '';
+    expect(promptCh9).toContain('<<< 第8章原文开始');
+    expect(promptCh9).not.toContain('<<< 第7章原文开始');
+    expect(chapters[8].recentProseWindowChapters).toBe(1);
 
-    // Verify Chapter 8 ends with 2 recent summaries (Ch7, Ch8), restored adaptive window, plus a non-empty milestone
+    // Verify Chapter 9 ends with 2 recent summaries (Ch8, Ch9), restored adaptive window, plus a non-empty milestone
     const mainWsBeforeFork = (await kernel.ctx.storyCrew.getBranchWorkspace(projectId, mainBranchId))
       .workspace;
     expect(mainWsBeforeFork.recentSummaries).toHaveLength(2);
     expect(mainWsBeforeFork.recentProseWindowChapters).toBeUndefined();
-    expect(mainWsBeforeFork.codex).toHaveLength(8); // All eight NPCs came from Scribe.
+    expect(mainWsBeforeFork.codex).toHaveLength(9); // All nine NPCs came from Scribe.
 
-    // Verify AdaptiveDispatcher ran ONLY on Ch7 model-judged volume transition (0 wasted calls on normal chapters!)
+    // Verify AdaptiveDispatcher ran ONLY on Ch8 model-judged volume transition (0 wasted calls on normal chapters!)
     const dispatcherCalls = callLog.filter((c) => c.role === 'adaptive_dispatcher');
     expect(dispatcherCalls).toHaveLength(1);
 
-    // Verify ZERO automatic actor-whisper / offstage-actor calls across all 8 chapters!
+    // Verify ZERO automatic actor-whisper / offstage-actor calls across all 9 chapters!
     const actorCallsBeforeRootClick = callLog.filter((c) => c.role === 'actor_sandbox');
     expect(actorCallsBeforeRootClick).toHaveLength(0);
     expect(chapters.every((c) => c.secretDiaries.length === 0)).toBe(true);
@@ -447,7 +447,7 @@ describe('L1 v3.0 极简毛坯房专项验收测试（Codex 按需唤醒 / 自�
     expect(mainWsAfterFork.soulMd).toBe(mainWsBeforeFork.soulMd);
     expect(mainWsAfterFork.soulMd).not.toContain('平行宇宙改写书魂');
     expect(mainWsAfterFork.pendingReaderNotes).toHaveLength(0);
-    expect(kernel.canon.getChapterLineage(mainBranchId)).toHaveLength(8);
+    expect(kernel.canon.getChapterLineage(mainBranchId)).toHaveLength(9);
 
     await kernel.stop();
   });

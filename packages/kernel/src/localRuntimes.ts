@@ -473,6 +473,41 @@ function isCodexAuthConfigured(): boolean {
   return fs.existsSync(path.join(codexHome, 'auth.json'));
 }
 
+const MAX_NODE_TIMEOUT_MS = 2_147_483_647;
+
+function startCodexDeadlines(
+  label: string,
+  timeouts: ReturnType<typeof resolveLocalRuntimeTimeouts>,
+  hasEmittedToken: () => boolean,
+  fail: (err: ProviderRequestError) => void,
+) {
+  const timeout = (message: string) =>
+    fail(new ProviderRequestError({ category: 'timeout', retryable: false, message }));
+  const overallMs = Math.min(timeouts.overallTimeoutMs, MAX_NODE_TIMEOUT_MS);
+  const overall = setTimeout(
+    () => timeout(`${label} 总超时（>${overallMs}ms）`),
+    overallMs,
+  );
+  overall.unref();
+  let progress: ReturnType<typeof setTimeout>;
+  const refresh = () => {
+    clearTimeout(progress);
+    const streaming = hasEmittedToken();
+    const ms = Math.min(streaming ? timeouts.idleTimeoutMs : timeouts.firstTokenTimeoutMs, MAX_NODE_TIMEOUT_MS);
+    const phase = streaming ? '流式空闲' : '响应';
+    progress = setTimeout(() => timeout(`${label} ${phase}超时（>${ms}ms）`), ms);
+    progress.unref();
+  };
+  refresh();
+  return {
+    refresh,
+    clear() {
+      clearTimeout(progress);
+      clearTimeout(overall);
+    },
+  };
+}
+
 async function runCodexAppServer(params: {
   binaryPath: string;
   provider: ProviderEndpointConfig;
@@ -515,7 +550,6 @@ async function runCodexAppServer(params: {
   let threadId: string | undefined;
   let turnId: string | undefined;
   let turnFinished = false;
-  let timedOut = false;
   let aborted = false;
   let nextRpcId = 1;
   let initRpcId = 0;
@@ -534,10 +568,9 @@ async function runCodexAppServer(params: {
     usage?: ParsedUsage;
   }>((resolve, reject) => {
     let settled = false;
-    let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
-      if (idleTimer) clearTimeout(idleTimer);
+      deadlines.clear();
       req.signal?.removeEventListener('abort', onAbort);
     };
 
@@ -561,17 +594,7 @@ async function runCodexAppServer(params: {
       });
     };
 
-    const armTimer = (ms: number) => {
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        timedOut = true;
-        const msg = hasEmittedToken
-          ? `Codex 流式输出中途空闲超时（>${ms}ms）`
-          : `Codex 响应超时（>${ms}ms）`;
-        fail(new ProviderRequestError({ category: 'timeout', retryable: false, message: msg }));
-      }, ms);
-      idleTimer.unref();
-    };
+    const deadlines = startCodexDeadlines('Codex', timeouts, () => hasEmittedToken, fail);
 
     const onAbort = () => {
       aborted = true;
@@ -597,7 +620,6 @@ async function runCodexAppServer(params: {
     };
 
     req.signal?.addEventListener('abort', onAbort, { once: true });
-    armTimer(isStream ? timeouts.firstTokenTimeoutMs : timeouts.requestTimeoutMs);
 
     child.stdin.on('error', () => {
       // Ignore EPIPE on early exit
@@ -632,6 +654,10 @@ async function runCodexAppServer(params: {
       }
 
       if (msg.error && typeof msg.error === 'object') {
+        if (msg.willRetry === true) {
+          deadlines.refresh();
+          return;
+        }
         const errObj = msg.error as Record<string, unknown>;
         const errMsg =
           typeof errObj.message === 'string' ? errObj.message : JSON.stringify(errObj);
@@ -712,8 +738,8 @@ async function runCodexAppServer(params: {
           streamedText += delta;
           hasEmittedToken = true;
           if (isStream) {
+            deadlines.refresh();
             callbacks?.onToken?.(delta);
-            armTimer(timeouts.idleTimeoutMs);
           }
         }
         return;
@@ -788,6 +814,10 @@ async function runCodexAppServer(params: {
       }
 
       if (method === 'error') {
+        if (paramsObj.willRetry === true) {
+          deadlines.refresh();
+          return;
+        }
         const errMsg =
           typeof paramsObj.message === 'string'
             ? paramsObj.message
@@ -834,7 +864,6 @@ async function runCodexAppServer(params: {
         );
         return;
       }
-      if (timedOut) return;
       if (turnFinished) {
         succeed();
         return;
@@ -926,17 +955,17 @@ async function runCodexExecCli(params: {
   let stderrText = '';
   let streamedText = '';
   let lastAgentMessage = '';
+  let lastErrorMessage = '';
+  let turnCompleted = false;
   let usage: ParsedUsage | undefined;
-  let errorMessages: string[] = [];
   let hasEmittedToken = false;
-  let timedOut = false;
+  let sawJsonEvent = false;
 
   const parsed = await new Promise<{ text: string; usage?: ParsedUsage }>((resolve, reject) => {
     let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = () => {
-      if (timer) clearTimeout(timer);
+      deadlines.clear();
       req.signal?.removeEventListener('abort', onAbort);
     };
 
@@ -947,17 +976,7 @@ async function runCodexExecCli(params: {
       void terminateChildProcess(child).finally(() => reject(err));
     };
 
-    const armTimer = (ms: number) => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        timedOut = true;
-        const msg = hasEmittedToken
-          ? `Codex CLI 流式空闲超时（>${ms}ms）`
-          : `Codex CLI 响应超时（>${ms}ms）`;
-        fail(new ProviderRequestError({ category: 'timeout', retryable: false, message: msg }));
-      }, ms);
-      timer.unref();
-    };
+    const deadlines = startCodexDeadlines('Codex CLI', timeouts, () => hasEmittedToken, fail);
 
     const onAbort = () => {
       fail(
@@ -970,15 +989,21 @@ async function runCodexExecCli(params: {
     };
 
     req.signal?.addEventListener('abort', onAbort, { once: true });
-    armTimer(isStream ? timeouts.firstTokenTimeoutMs : timeouts.requestTimeoutMs);
 
     const emitDelta = (delta: string) => {
       if (!delta) return;
       streamedText += delta;
       hasEmittedToken = true;
       if (isStream) {
+        deadlines.refresh();
         callbacks?.onToken?.(delta);
-        armTimer(timeouts.idleTimeoutMs);
+      }
+    };
+
+    const recordDiagnostic = (message: string, willRetry: unknown) => {
+      lastErrorMessage = message;
+      if (willRetry === true || (willRetry !== false && /^Reconnecting\b/i.test(message.trimStart()))) {
+        deadlines.refresh();
       }
     };
 
@@ -991,6 +1016,7 @@ async function runCodexExecCli(params: {
       } catch {
         return;
       }
+      sawJsonEvent = true;
 
       const etype = typeof event.type === 'string' ? event.type : '';
       if (etype === 'item.delta' || etype === 'agent_message_delta') {
@@ -1029,12 +1055,13 @@ async function runCodexExecCli(params: {
             emitDelta(item.text.slice(streamedText.length));
           }
         } else if (item?.type === 'error') {
-          errorMessages.push(String(item.message || JSON.stringify(item)));
+          recordDiagnostic(String(item.message || JSON.stringify(item)), item.willRetry ?? event.willRetry);
         }
         return;
       }
 
       if (etype === 'turn.completed') {
+        turnCompleted = true;
         const u =
           event.usage && typeof event.usage === 'object'
             ? (event.usage as Record<string, unknown>)
@@ -1057,7 +1084,11 @@ async function runCodexExecCli(params: {
             : typeof event.error === 'string'
               ? event.error
               : JSON.stringify(event);
-        errorMessages.push(msg);
+        if (etype === 'turn.failed') {
+          fail(classifyLocalRuntimeError(`Codex CLI 执行失败：${msg}`, [provider.apiKey]));
+        } else {
+          recordDiagnostic(msg, event.willRetry);
+        }
       }
     };
 
@@ -1096,7 +1127,7 @@ async function runCodexExecCli(params: {
         processLine(stdoutBuffer);
         stdoutBuffer = '';
       }
-      if (settled || timedOut) return;
+      if (settled) return;
       settled = true;
       cleanup();
 
@@ -1111,8 +1142,11 @@ async function runCodexExecCli(params: {
         return;
       }
 
-      if (errorMessages.length > 0 || code !== 0) {
-        const detail = errorMessages.join('；') || trimStderrTail(stderrText) || `exit=${code}`;
+      if (!turnCompleted && (code !== 0 || lastErrorMessage || sawJsonEvent)) {
+        const detail =
+          trimStderrTail(stderrText) ||
+          lastErrorMessage ||
+          (sawJsonEvent ? `输出提前中断（未收到 turn.completed，exit=${code}）` : `exit=${code}`);
         reject(classifyLocalRuntimeError(`Codex CLI 执行失败：${detail}`, [provider.apiKey]));
         return;
       }
