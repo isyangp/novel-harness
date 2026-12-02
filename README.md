@@ -7,15 +7,20 @@
 
 **StoryCrew（私享书房）** 是一个运行在本机的长篇 AI 小说阅读与共创应用，底层引擎为 **Novel Harness（V3.7.1）**。
 
-如果你只想快速看功能长什么样，直接看下面的功能预览；这篇 README 更想讲清楚三件事：**我们做了什么（What）、为什么反着来做以及实验发现了什么（Why）、实际跑起来表现怎么样（How）**。
+如果你只想快速看功能长什么样，直接看下面的演示视频；这篇 README 更想讲清楚三件事：**我们做了什么（What）、为什么反着来做以及实验发现了什么（Why）、实际跑起来表现怎么样（How）**。
 
 ---
 
-## 功能预览
+## 演示视频（2 分 21 秒 · 带语音讲解）
 
-<!-- 如需在此处嵌入完整 2 分 21 秒带语音演示视频：将本地 demo-v371/storycrew-v371-demo-github.mp4 拖入任意 GitHub Issue 评论框获取永久链接，替换此注释并独占一行即可渲染原生播放器。 -->
+https://github.com/user-attachments/assets/dc3a662e-4a46-4a68-90bd-9e604cb01410
+
+<details>
+<summary>15 秒无声精华动图快览</summary>
 
 ![StoryCrew V3.7.1 功能精华预览：扉页 6ms 瞬开、深炭夜读、平行分叉与幕后作者手记](docs/demo/storycrew-v371-teaser.gif)
+
+</details>
 
 ---
 
